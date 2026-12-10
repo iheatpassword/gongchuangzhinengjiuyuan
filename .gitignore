@@ -1,0 +1,86 @@
+# ============================================================
+#  STM32H723 (H7a) CMake 工程 —— Git 忽略清单
+#  原则：只提交源码 / 工程描述 / 顶层构建脚本，
+#        编译产物、本机 IDE 配置、工具链本地状态一律不入库。
+# ============================================================
+
+# ---------- 构建输出目录（CMake / Ninja / CubeMX 生成） ----------
+build/
+build-*/
+cmake-build-*/
+out/
+Debug/
+Release/
+.cache/
+
+# ---------- CMake 中间文件 ----------
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+install_manifest.txt
+compile_commands.json
+build.ninja
+*.ninja
+.ninja_deps
+.ninja_log
+CMakeUserPresets.json
+
+# ---------- 编译 / 链接产物 ----------
+*.o
+*.obj
+*.d
+*.su
+*.elf
+*.axf
+*.bin
+*.hex
+*.map
+*.lst
+*.crf
+*.dep
+*.lnp
+*.sct
+*.scr
+*.iex
+*.htm
+*.i
+*.ii
+# 注意：startup_stm32h723xx.s 等启动汇编是源码，不能整类忽略 .s
+
+# ---------- 调试器 / 烧录日志 ----------
+*.log
+*.trace
+JLinkLog.txt
+JLinkSettings.ini
+openocd*.cfg.bak
+
+# ---------- 编辑器 / IDE 配置（本机相关，不入库） ----------
+.vscode/
+.settings/
+.idea/
+.vs/
+*.code-workspace
+*.uvguix.*
+*.uvoptx
+*.uvprojx.bak
+*.suo
+*.user
+
+# ---------- 系统 / 临时文件 ----------
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.swp
+*~
+*.tmp
+*.bak
+*.orig
+*.rej
+
+# ---------- 工具链 / 生成器本地状态 ----------
+mx.scratch
+.mxproject.bak
+
+# ---------- 参考素材（比赛文档、图片、笔记，非代码） ----------
+saiTi/

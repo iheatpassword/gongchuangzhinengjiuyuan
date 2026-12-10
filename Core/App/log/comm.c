@@ -1,0 +1,359 @@
+#include "comm.h"
+
+#include "uart_icm42688.h"
+#include "motor_control.h"
+#include "log/app_log.h"
+#include "uart_base.h"
+#include "uart_protocol.h"
+#include "uarts.h"
+
+#include "FreeRTOS.h"
+#include "task.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------ */
+/* 文本命令行：<命令名>[:<参数>]\n                                      */
+/* ------------------------------------------------------------------ */
+
+#define COMM_LINE_MAX   64u
+#define COMM_READ_MS    10u     /* 上位机口阻塞读取时间，决定指令最大延迟 */
+
+/* 控制台二进制协议：统一帧 AA 55 DEV CMD LEN DATA CKSUM，校验用 CRC8。 */
+#define COMM_DEVICE_ID  0x01u
+
+/* 两个口分工：
+ *   USART3：上位机二进制指令（0x01 速度、0x02 舵机）及二进制应答；
+ *   USART1：调试控制台文本命令（pid/ff/store/dump/stat/imu/cal/help），
+ *           文本回显和日志也都从这里出。 */
+#define COMM_HOST_UART    uart3
+#define COMM_CONSOLE_UART uart1
+
+/* 本模块自己的任务参数（init 中创建）。 */
+#ifndef COMM_TASK_STACK_WORDS
+#define COMM_TASK_STACK_WORDS 384u
+#endif
+#ifndef COMM_TASK_PRIORITY
+#define COMM_TASK_PRIORITY 4u
+#endif
+
+typedef int (*command_handler_t)(const char *args, size_t len);
+
+typedef struct {
+    const char *name;
+    command_handler_t handler;
+} command_entry_t;
+
+static int comm_handle_stat(const char *args, size_t len);
+static int comm_handle_help(const char *args, size_t len);
+static int comm_handle_imu(const char *args, size_t len);
+static int comm_handle_cal(const char *args, size_t len);
+static int comm_handle_pid(const char *args, size_t len);
+static int comm_handle_ff(const char *args, size_t len);
+static int comm_handle_store(const char *args, size_t len);
+static int comm_handle_dump(const char *args, size_t len);
+
+/* 以后加电机/舵机只需加一行表项和处理函数。 */
+static const command_entry_t commands[] = {
+    {"stat", comm_handle_stat},
+    {"help", comm_handle_help},
+    {"imu", comm_handle_imu},
+    {"cal", comm_handle_cal},
+    {"pid", comm_handle_pid},
+    {"ff", comm_handle_ff},
+    {"store", comm_handle_store},
+    {"dump", comm_handle_dump},
+};
+
+/* ------------------------------------------------------------------ */
+/* 二进制协议（统一底层协议 uart_protocol）：只在上位机口 USART3 上解析   */
+/* ------------------------------------------------------------------ */
+
+enum {
+    COMM_PKT_VEL_CMD = 0x01,   /* 下行：int16 v_mm_s, int16 w_mrad_s（小端） */
+    COMM_PKT_SERVO_CMD = 0x02, /* 下行：int16 舵机角度（度，0~180） */
+    COMM_PKT_UNKNOWN = 0xFF,   /* 上行：payload[0] 为未知命令码 */
+};
+
+/* 控制台二进制协议实例：设备 ID 0x01，校验方式 CRC8。 */
+static const uart_proto_config_t proto_config = {
+    .device_id = COMM_DEVICE_ID,
+    .checksum = UART_PROTO_CKSUM_CRC8,
+};
+
+static char line[COMM_LINE_MAX];
+static size_t used;
+static bool discard;
+
+/* 上位机口只有二进制帧，不需要文本模式标志。 */
+static uart_proto_t proto;
+
+/* ------------------------------------------------------------------ */
+/* 发送辅助：二进制帧经 BSP 异步发送队列（多发送者安全）                 */
+/* ------------------------------------------------------------------ */
+
+static void send_packet(uint8_t cmd, const uint8_t *payload, uint32_t len)
+{
+    uint8_t frame[UART_PROTO_MAX_FRAME];
+    uint8_t dev = proto.dev_id;
+
+    if (dev == 0u || dev == UART_PROTO_DEV_ID_BROADCAST)
+        dev = COMM_DEVICE_ID;
+
+    uint32_t size = uart_proto_pack_to(frame, sizeof(frame), dev,
+                                       UART_PROTO_CKSUM_CRC8, cmd, payload, len);
+    if (size)
+        (void)uart_write_async(COMM_HOST_UART, frame, size);
+}
+
+static void handle_packet(uint8_t cmd, const uint8_t *payload, uint32_t len)
+{
+    bool handled = false;
+
+    switch (cmd) {
+    case COMM_PKT_VEL_CMD:
+        /* 交给控制模块校验并投递；本层不阻塞、不碰硬件。 */
+        handled = (motor_control_handle_velocity(payload, len) == ERR_OK);
+        break;
+
+    case COMM_PKT_SERVO_CMD:
+        handled = (motor_control_handle_servo(payload, len) == ERR_OK);
+        break;
+
+    default:
+        break;
+    }
+
+    if (!handled) {
+        uint8_t bad = cmd;
+        send_packet(COMM_PKT_UNKNOWN, &bad, 1u);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 文本命令处理函数（只做参数校验/转发，重活交给各模块自己的任务）       */
+/* ------------------------------------------------------------------ */
+
+static int comm_handle_stat(const char *args, size_t len)
+{
+    static const char *const tags[2] = { "uart1", "uart3" };
+    uart_base_t *const ports[2] = { COMM_CONSOLE_UART, COMM_HOST_UART };
+
+    (void)args;
+    if (len)
+        return ERR_INVAL;
+
+    for (unsigned i = 0; i < 2u; ++i) {
+        uart_stats_t st;
+        int rc = uart_get_stats(ports[i], &st);
+        if (rc != ERR_OK)
+            return rc;
+
+        const uint32_t values[8] = {
+            st.rx_bytes, st.rx_errors, st.rx_dropped,
+            st.tx_bytes, st.tx_queued, st.tx_dropped,
+            st.tx_timeouts, st.tx_errors,
+        };
+        (void)app_log_u32(tags[i], values, 8u);
+    }
+    return ERR_OK;
+}
+
+static int comm_handle_help(const char *args, size_t len)
+{
+    (void)args;
+    if (len)
+        return ERR_INVAL;
+
+    app_log_text("help", "stat imu cal dump help");
+    app_log_text("help", "pid:<0|1>,<kp>,<ki>,<kd> ff:<0|1>,<kff>,<db>");
+    app_log_text("help", "store:<0 load|1 save|2 default>  bin 0x01=vel 0x02=servo");
+    app_log_text("help", "text: USART1   bin: USART3");
+    return ERR_OK;
+}
+
+/* 调试用：打印 601 模块最近一帧姿态角；数据由 icm42688 任务持续更新。 */
+static int comm_handle_imu(const char *args, size_t len)
+{
+    icm42688_data_t data;
+
+    (void)args;
+    if (len)
+        return ERR_INVAL;
+
+    if (!icm42688_read(&data)) {
+        app_log_text("imu", "NODATA");
+        return ERR_OK;
+    }
+
+    const float angles[3] = { data.yaw, data.pitch, data.roll };
+    app_log_f32("imu", angles, 3u);
+    return ERR_OK;
+}
+
+/* 手动触发 601 的 0x10 静止校准（调用时模块必须保持静止）。 */
+static int comm_handle_cal(const char *args, size_t len)
+{
+    (void)args;
+    if (len)
+        return ERR_INVAL;
+
+    int rc = icm42688_calibrate();
+    app_log_text("cal", rc == ERR_OK ? "OK" : "FAIL");
+    return rc;
+}
+
+/* 底盘参数：只做解析和转发，改参数/PID 由电机模块负责。 */
+static int comm_handle_pid(const char *args, size_t len)
+{
+    return motor_control_handle_text(MOTOR_TEXT_PID, args, len);
+}
+
+static int comm_handle_ff(const char *args, size_t len)
+{
+    return motor_control_handle_text(MOTOR_TEXT_FF, args, len);
+}
+
+static int comm_handle_store(const char *args, size_t len)
+{
+    return motor_control_handle_text(MOTOR_TEXT_STORE, args, len);
+}
+
+static int comm_handle_dump(const char *args, size_t len)
+{
+    return motor_control_handle_text(MOTOR_TEXT_DUMP, args, len);
+}
+
+/* ------------------------------------------------------------------ */
+/* 文本分发                                                             */
+/* ------------------------------------------------------------------ */
+
+static void dispatch_line(void)
+{
+    if (discard || used == 0u)
+        return;
+
+    size_t length = used;
+
+    /* 去掉行尾的 CR/LF 以及空白。 */
+    while (length > 0u &&
+           (line[length - 1u] == '\r' || line[length - 1u] == ' ' ||
+            line[length - 1u] == '\t'))
+        --length;
+    if (length == 0u)
+        return;
+
+    /* 找到第一个 ':'（没有冒号则整行都是命令名，参数长度为 0）。 */
+    size_t name_len = length;
+    const char *args = line + length;
+    size_t args_len = 0u;
+    for (size_t i = 0; i < length; ++i) {
+        if (line[i] == ':') {
+            name_len = i;
+            args = line + i + 1u;
+            args_len = length - i - 1u;
+            break;
+        }
+    }
+
+    for (size_t c = 0; c < sizeof(commands) / sizeof(commands[0]); ++c) {
+        size_t cmd_len = strlen(commands[c].name);
+        if (cmd_len == name_len && memcmp(line, commands[c].name, cmd_len) == 0) {
+            int rc = commands[c].handler(args, args_len);
+            if (rc != ERR_OK)
+                app_log_text("console", "ERR");
+            return;
+        }
+    }
+
+    app_log_text("console", "UNKNOWN");
+}
+
+/* ------------------------------------------------------------------ */
+/* 字节流解析：文本行 / 二进制帧二选一，按字节自动切换                   */
+/* ------------------------------------------------------------------ */
+
+/* 上位机口：交给 uart_protocol 状态机；非法帧由它自己重新同步。 */
+static void host_feed(uint8_t byte)
+{
+    uart_proto_status_t status = uart_proto_push(&proto, byte);
+
+    if (status == UART_PROTO_PACKET) {
+        handle_packet(proto.cmd, proto.payload, proto.len);
+    } else if (status < 0) {
+        app_log_text("proto", "ERR");
+    }
+}
+
+/* 调试口：拼以 \n 结尾的文本行。 */
+static void console_feed(uint8_t byte)
+{
+    if (byte == '\n') {
+        dispatch_line();
+        used = 0u;
+        discard = false;
+    } else if (byte != '\r') {
+        if (used < sizeof(line)) {
+            line[used++] = (char)byte;
+        } else {
+            discard = true; /* 超长行整行丢弃，等下一个换行重新同步 */
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 对外接口                                                             */
+/* ------------------------------------------------------------------ */
+
+int comm_init(void)
+{
+    int rc;
+
+    /* 缓冲模式：BSP 内部环形缓冲 + uart_read()。 */
+    rc = uart_rx_start(COMM_HOST_UART, NULL, NULL);
+    if (rc != ERR_OK)
+        return rc;
+
+    rc = uart_rx_start(COMM_CONSOLE_UART, NULL, NULL);
+    if (rc != ERR_OK)
+        return rc;
+
+    uart_proto_init(&proto, &proto_config);
+
+    /* 通信任务由本模块自己创建。 */
+    if (xTaskCreate(comm_run, "comm", COMM_TASK_STACK_WORDS, NULL,
+                    COMM_TASK_PRIORITY, NULL) != pdPASS)
+        return ERR_STATE;
+
+    return ERR_OK;
+}
+
+void comm_run(void *argument)
+{
+    uint8_t chunk[32];
+
+    (void)argument;
+
+    for (;;) {
+        /* 上位机口用短阻塞读，保证 50 Hz 指令的延迟可控。 */
+        int n = uart_read(COMM_HOST_UART, chunk, sizeof(chunk), COMM_READ_MS);
+        if (n > 0) {
+            for (int i = 0; i < n; ++i)
+                host_feed(chunk[i]);
+        } else if (n < 0) {
+            app_log_text("comm", "HOST_RXERR");
+        }
+
+        /* 调试口按轮询读，不额外阻塞控制节奏。 */
+        n = uart_read(COMM_CONSOLE_UART, chunk, sizeof(chunk), 0);
+        if (n > 0) {
+            for (int i = 0; i < n; ++i)
+                console_feed(chunk[i]);
+        } else if (n < 0) {
+            app_log_text("comm", "CON_RXERR");
+        }
+    }
+}
