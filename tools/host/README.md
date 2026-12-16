@@ -40,6 +40,7 @@ python -m gc_host clear --port COM7
 - `drive` **正常结束**补发 5 帧零速（走正常斜坡，不锁存）；**Ctrl-C 或串口中途写失败**会立即补发 `0x03` 急停并保持锁存（退出码 130），要显式 `clear` 后才会再次接受运动。串口彻底断了时，仍有固件的 300 ms 链路超时和外部断电兜底。
 - `monitor` 默认连续运行、3 s 无有效遥测退出码 2；`--every N` 降屏显频率但 CSV 写所有帧。CSV 每一行对应一个遥测快照、含 flags 原始整数值。
 - `step` 必须先收到实时遥测且未锁存才允许运动（无遥测退出2、锁存退出3）；正常结束发零速；异常/Ctrl-C发急停。`--hz` 默认50，**当前WCH链路建议用 `--hz 20 --rate 20`**（20Hz下10s实测连续无缺帧；50Hz一次手转/轮动压测中出现丢帧/CRC错/乱序，未确认是WCH驱动还是接线扰动，不要默认50Hz）。CSV列增加 `host_time_s,phase,command_v_mm_s,command_w_mrad_s`；phase 为 `pre/on/post`。
+- `step --yaw-hold-cdeg <±18000>`（可选，B1）：先发0x06并等遥测确认mode=1且target相等，才允许开始0x01阶跃；`--w`必须0。CSV多一列`yaw_hold_cdeg`，可直接观察`yaw_target_cdeg/yaw_error_cdeg/yaw_cmd_mrad_s/mode`；正常结束时先发零速再发0x07释放，异常发急停（自动退出航向）。如果运行中看到mode=2会拒绝继续控制。WCH建议同时`--rate 20 --hz 20`，不要把它用于未获准的落地高速试验。
 - `clear` 同样等实时遥测确认解锁，避免把旧缓存当回执。`estop` 是一发式，不读回执；用 `monitor` 或 `clear` 的遥测确认；`clear` 超时退出1（仍锁存/仍在动/遥测没回）。
 - `--port`：`monitor/drive/step/estop/clear` 是接到 USART3 的适配器口；**当前实际用 WCH USB串口 COM18**（用户换线后HORCO COM19不在位）；`console` 用HORCO USART1 **COM30**。当前链路实测见 §6.2。pyserial可装在 `tools/host/.deps`（已忽略），运行时PYTHONPATH含它和`tools/host`。
 

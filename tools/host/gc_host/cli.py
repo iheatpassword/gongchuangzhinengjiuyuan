@@ -25,6 +25,8 @@ from .protocol import (
     estop_frame,
     set_telemetry_hz_frame,
     velocity_frame,
+    yaw_hold_frame,
+    yaw_release_frame,
 )
 
 
@@ -302,6 +304,11 @@ def _cmd_step(args) -> int:
         raise SystemExit("--pre/--post must be non-negative and --on positive")
     if args.rate <= 0:
         raise SystemExit("--rate must be positive")
+    if args.yaw_hold_cdeg is not None:
+        if not -18000 <= args.yaw_hold_cdeg <= 18000:
+            raise SystemExit("--yaw-hold-cdeg must be in -18000..18000")
+        if args.w != 0:
+            raise SystemExit("--w must be 0 with --yaw-hold-cdeg (firmware ignores w in hold mode)")
 
     port = _open_serial(args.port, args.baud)
     parser = FrameParser()
@@ -311,6 +318,8 @@ def _cmd_step(args) -> int:
     interrupted = False
     telemetry_count = 0
     frames_sent = 0
+    yaw_requested = args.yaw_hold_cdeg is not None
+    yaw_active = False
     try:
         port.write(set_telemetry_hz_frame(args.hz))
         if args.csv:
@@ -319,7 +328,7 @@ def _cmd_step(args) -> int:
             csv_file = csv_path.open("w", newline="", encoding="utf-8")
             writer = csv.DictWriter(
                 csv_file,
-                fieldnames=["host_time_s", "phase", "command_v_mm_s", "command_w_mrad_s"]
+                fieldnames=["host_time_s", "phase", "command_v_mm_s", "command_w_mrad_s", "yaw_hold_cdeg"]
                 + [f.name for f in fields(Telemetry)],
             )
             writer.writeheader()
@@ -333,6 +342,25 @@ def _cmd_step(args) -> int:
         if latest.estop_latched:
             print("refusing to move: firmware E-stop is latched; send `clear` first", file=sys.stderr)
             return 3
+
+        if yaw_requested:
+            port.write(yaw_hold_frame(args.yaw_hold_cdeg))
+            enable_deadline = time.monotonic() + args.startup_timeout
+            faulted = False
+            while time.monotonic() < enable_deadline and not yaw_active and not faulted:
+                for frame in _read_available(port, parser):
+                    status = _telemetry_from_frame(frame)
+                    if status is None:
+                        continue
+                    latest = status
+                    if status.mode == 1 and status.yaw_target_cdeg == args.yaw_hold_cdeg:
+                        yaw_active = True
+                    elif status.mode == 2:
+                        faulted = True
+                time.sleep(0.002)
+            if not yaw_active:
+                print("refusing to move: firmware did not acknowledge YAW_HOLD", file=sys.stderr)
+                return 3
 
         phases = [
             ("pre", args.pre, 0, 0),
@@ -373,6 +401,7 @@ def _cmd_step(args) -> int:
                         "phase": phase,
                         "command_v_mm_s": v,
                         "command_w_mrad_s": w,
+                        "yaw_hold_cdeg": "" if args.yaw_hold_cdeg is None else args.yaw_hold_cdeg,
                     }
                     row.update(status.as_dict())
                     writer.writerow(row)
@@ -391,6 +420,8 @@ def _cmd_step(args) -> int:
                 print("ESTOP sent after interrupted/failed step", file=sys.stderr)
             else:
                 _write_all(port, [velocity_frame(0, 0)] * 3)
+                if yaw_requested:
+                    port.write(yaw_release_frame())
         finally:
             port.close()
             if csv_file is not None:
@@ -502,6 +533,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hz", type=int, choices=range(1, 51), default=50, help="telemetry rate during test")
     p.add_argument("--startup-timeout", type=float, default=1.5, help="seconds to wait for first telemetry")
     p.add_argument("--csv", help="write synchronized telemetry samples to this CSV")
+    p.add_argument("--yaw-hold-cdeg", type=int, default=None,
+                   help="enable 0x06 relative heading hold (CCW/left +, 0.01deg); w must stay 0")
     p.set_defaults(func=_cmd_step)
 
     p = sub.add_parser("estop", help="send latched software E-stop")
