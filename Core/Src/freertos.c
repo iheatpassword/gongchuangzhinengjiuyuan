@@ -141,5 +141,25 @@ void StartDefaultTask(void *argument)
 /* Private application code --------------------------------------------------*/
 /* USER CODE BEGIN Application */
 
-/* USER CODE END Application */
+/*
+ * configCHECK_FOR_STACK_OVERFLOW=2：任务栈尾填充被破坏时在本任务上下文调用。
+ * 不做会大量压栈的日志，先把驱动输出清零并点亮故障 LED；中断关闭后 IWDG
+ * 仍会倒计时复位。复位不等于切断动力，最终安全仍依赖外部断电。
+ */
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
+{
+  (void)xTask;
+  (void)pcTaskName;
+  __disable_irq();
+  if (motor_l != NULL && motor_l->ops != NULL && motor_l->ops->set_speed != NULL)
+    (void)motor_l->ops->set_speed(motor_l, 0);
+  if (motor_r != NULL && motor_r->ops != NULL && motor_r->ops->set_speed != NULL)
+    (void)motor_r->ops->set_speed(motor_r, 0);
+  HAL_GPIO_WritePin(LED3_GPIO_Port, LED3_Pin, GPIO_PIN_SET);
+  for (;;)
+  {
+    __NOP();
+  }
+}
 
+/* USER CODE END Application */

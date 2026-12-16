@@ -3,6 +3,7 @@
 #include "uart_icm42688.h"
 #include "motor_control.h"
 #include "log/app_log.h"
+#include "log/host_protocol.h"
 #include "uart_base.h"
 #include "uart_protocol.h"
 #include "uarts.h"
@@ -55,6 +56,8 @@ static int comm_handle_pid(const char *args, size_t len);
 static int comm_handle_ff(const char *args, size_t len);
 static int comm_handle_store(const char *args, size_t len);
 static int comm_handle_dump(const char *args, size_t len);
+static int comm_handle_stop(const char *args, size_t len);
+static int comm_handle_clear(const char *args, size_t len);
 
 /* 以后加电机/舵机只需加一行表项和处理函数。 */
 static const command_entry_t commands[] = {
@@ -66,6 +69,8 @@ static const command_entry_t commands[] = {
     {"ff", comm_handle_ff},
     {"store", comm_handle_store},
     {"dump", comm_handle_dump},
+    {"stop", comm_handle_stop},
+    {"clear", comm_handle_clear},
 };
 
 /* ------------------------------------------------------------------ */
@@ -73,9 +78,12 @@ static const command_entry_t commands[] = {
 /* ------------------------------------------------------------------ */
 
 enum {
-    COMM_PKT_VEL_CMD = 0x01,   /* 下行：int16 v_mm_s, int16 w_mrad_s（小端） */
-    COMM_PKT_SERVO_CMD = 0x02, /* 下行：int16 舵机角度（度，0~180） */
-    COMM_PKT_UNKNOWN = 0xFF,   /* 上行：payload[0] 为未知命令码 */
+    COMM_PKT_VEL_CMD = HOST_CMD_VELOCITY,
+    COMM_PKT_SERVO_CMD = HOST_CMD_SERVO,
+    COMM_PKT_ESTOP = HOST_CMD_ESTOP,
+    COMM_PKT_CLEAR_ESTOP = HOST_CMD_CLEAR_ESTOP,
+    COMM_PKT_TELEMETRY_CFG = HOST_CMD_TELEMETRY_CFG,
+    COMM_PKT_UNKNOWN = HOST_CMD_ERROR,
 };
 
 /* 控制台二进制协议实例：设备 ID 0x01，校验方式 CRC8。 */
@@ -90,6 +98,33 @@ static bool discard;
 
 /* 上位机口只有二进制帧，不需要文本模式标志。 */
 static uart_proto_t proto;
+static TaskHandle_t s_comm_task;
+
+/* 坏帧日志限速：最多每秒一条 ERR；被合并的次数在下次放行时报告。 */
+static bool s_proto_logged;
+static TickType_t s_proto_last_log_tick;
+static uint32_t s_proto_error_total;
+static uint32_t s_proto_error_suppressed;
+
+static void log_proto_error(void)
+{
+    TickType_t now = xTaskGetTickCount();
+
+    s_proto_error_total++;
+    if (!s_proto_logged ||
+        (now - s_proto_last_log_tick) >= pdMS_TO_TICKS(1000u)) {
+        (void)app_log_text("proto", "ERR");
+        if (s_proto_error_suppressed != 0u) {
+            const uint32_t count = s_proto_error_suppressed;
+            (void)app_log_u32("proto_suppressed", &count, 1u);
+            s_proto_error_suppressed = 0u;
+        }
+        s_proto_logged = true;
+        s_proto_last_log_tick = now;
+    } else {
+        s_proto_error_suppressed++;
+    }
+}
 
 /* ------------------------------------------------------------------ */
 /* 发送辅助：二进制帧经 BSP 异步发送队列（多发送者安全）                 */
@@ -121,6 +156,18 @@ static void handle_packet(uint8_t cmd, const uint8_t *payload, uint32_t len)
 
     case COMM_PKT_SERVO_CMD:
         handled = (motor_control_handle_servo(payload, len) == ERR_OK);
+        break;
+
+    case COMM_PKT_ESTOP:
+        handled = (len == 0u && motor_control_handle_estop() == ERR_OK);
+        break;
+
+    case COMM_PKT_CLEAR_ESTOP:
+        handled = (len == 0u && motor_control_handle_clear_estop() == ERR_OK);
+        break;
+
+    case COMM_PKT_TELEMETRY_CFG:
+        handled = (motor_control_handle_telemetry_config(payload, len) == ERR_OK);
         break;
 
     default:
@@ -159,6 +206,59 @@ static int comm_handle_stat(const char *args, size_t len)
         };
         (void)app_log_u32(tags[i], values, 8u);
     }
+
+    {
+        const uint32_t values[3] = {
+            icm42688_frame_count(),
+            icm42688_error_count(),
+            icm42688_stack_free_words(),
+        };
+        (void)app_log_u32("imu_stats", values, 3u);
+    }
+
+    {
+        app_log_stats_t log_st;
+        if (app_log_get_stats(&log_st) == ERR_OK) {
+            const uint32_t values[4] = {
+                log_st.enqueued, log_st.dropped,
+                log_st.format_errors, log_st.send_errors,
+            };
+            (void)app_log_u32("log_stats", values, 4u);
+        }
+    }
+
+    {
+        motor_control_health_t health;
+        if (motor_control_get_health(&health) == ERR_OK) {
+            const uint32_t values[8] = {
+                health.control_cycles, health.overruns, health.ctrl_max_late_ms,
+                health.estop_count, health.telemetry_sequence, health.telemetry_tx_drops,
+                health.estop_latched, health.watchdog_enabled,
+            };
+            (void)app_log_u32("ctrl_stats", values, 8u);
+            const uint32_t cause = health.reset_cause;
+            (void)app_log_u32("reset_cause", &cause, 1u);
+            const uint32_t stack[4] = {
+                health.stack_free_words,
+                app_log_stack_free_words(),
+                (uint32_t)uxTaskGetStackHighWaterMark(s_comm_task),
+                icm42688_stack_free_words(),
+            };
+            (void)app_log_u32("task_stack", stack, 4u);
+            const uint32_t heap[2] = {
+                (uint32_t)xPortGetFreeHeapSize(),
+                (uint32_t)xPortGetMinimumEverFreeHeapSize(),
+            };
+            (void)app_log_u32("heap_stats", heap, 2u);
+        }
+    }
+
+    {
+        const uint32_t values[2] = {
+            s_proto_error_total, s_proto_error_suppressed,
+        };
+        (void)app_log_u32("proto_stats", values, 2u);
+    }
     return ERR_OK;
 }
 
@@ -168,10 +268,11 @@ static int comm_handle_help(const char *args, size_t len)
     if (len)
         return ERR_INVAL;
 
-    app_log_text("help", "stat imu cal dump help");
+    app_log_text("help", "stat imu cal dump help stop clear");
     app_log_text("help", "pid:<0|1>,<kp>,<ki>,<kd> ff:<0|1>,<kff>,<db>");
-    app_log_text("help", "store:<0 load|1 save|2 default>  bin 0x01=vel 0x02=servo");
-    app_log_text("help", "text: USART1   bin: USART3");
+    app_log_text("help", "store:<0 load|1 save|2 default>");
+    app_log_text("help", "bin:01=vel 02=servo 03=estop 04=clear 05=telem_hz");
+    app_log_text("help", "text: USART1   bin+telem: USART3");
     return ERR_OK;
 }
 
@@ -225,6 +326,22 @@ static int comm_handle_store(const char *args, size_t len)
 static int comm_handle_dump(const char *args, size_t len)
 {
     return motor_control_handle_text(MOTOR_TEXT_DUMP, args, len);
+}
+
+static int comm_handle_stop(const char *args, size_t len)
+{
+    (void)args;
+    if (len != 0u)
+        return ERR_INVAL;
+    return motor_control_handle_estop();
+}
+
+static int comm_handle_clear(const char *args, size_t len)
+{
+    (void)args;
+    if (len != 0u)
+        return ERR_INVAL;
+    return motor_control_handle_clear_estop();
 }
 
 /* ------------------------------------------------------------------ */
@@ -284,7 +401,7 @@ static void host_feed(uint8_t byte)
     if (status == UART_PROTO_PACKET) {
         handle_packet(proto.cmd, proto.payload, proto.len);
     } else if (status < 0) {
-        app_log_text("proto", "ERR");
+        log_proto_error();
     }
 }
 
@@ -325,7 +442,7 @@ int comm_init(void)
 
     /* 通信任务由本模块自己创建。 */
     if (xTaskCreate(comm_run, "comm", COMM_TASK_STACK_WORDS, NULL,
-                    COMM_TASK_PRIORITY, NULL) != pdPASS)
+                    COMM_TASK_PRIORITY, &s_comm_task) != pdPASS)
         return ERR_STATE;
 
     return ERR_OK;

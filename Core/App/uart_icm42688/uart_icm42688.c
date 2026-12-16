@@ -447,6 +447,11 @@ uint32_t icm42688_error_count(void)
     return count;
 }
 
+uint32_t icm42688_stack_free_words(void)
+{
+    return s_task ? (uint32_t)uxTaskGetStackHighWaterMark(s_task) : 0u;
+}
+
 void icm42688_clear_counters(void)
 {
     if (s_lock != NULL) {

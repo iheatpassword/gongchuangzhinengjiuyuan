@@ -2,11 +2,16 @@
 
 #include "encoders.h"
 #include "log/app_log.h"
+#include "log/host_protocol.h"
 #include "motor_servo.h"
 #include "motors.h"
 #include "pid.h"
 #include "storage.h"
 #include "tim.h"
+#include "uart_protocol.h"
+#include "uarts.h"
+#include "watchdog.h"
+#include "uart_icm42688.h"
 
 #include "FreeRTOS.h"
 #include "queue.h"
@@ -74,6 +79,22 @@
 #define SERVO_INIT_DEG     90u
 #define SERVO_MAX_DEG      180u
 
+/* 指令队列深度。速度和舵机走普通队列，急停/解除走独立队列，避免被速度流挤掉。 */
+#define CMD_QUEUE_DEPTH       8u
+#define URGENT_QUEUE_DEPTH    8u
+
+/* 控制周期迟到超过该值（tick）记一次 overrun；1 tick 的调度抖动属正常。 */
+#define CTRL_OVERRUN_TICKS    2
+
+/* 解除急停时判定"静止"的实测轮速门限（rpm，低通后的绝对值）。 */
+#define ESTOP_CLEAR_MAX_RPM   5.0f
+
+/* WDG 名义超时。仅在控制任务每个周期喂一次；任何卡死都将停止喂狗。 */
+#define WATCHDOG_TIMEOUT_MS   2000u
+
+/* 遥测里的 IMU 有效门限；超过它即使驱动 valid 未及时清也判无效。 */
+#define TELEMETRY_IMU_MAX_AGE_MS 1000u
+
 /* 需要停车后才执行的 Flash 操作请求。 */
 enum {
     REQ_NONE = 0,
@@ -81,6 +102,45 @@ enum {
     REQ_SAVE = 2,
     REQ_DEFAULT = 3,
 };
+
+typedef struct {
+    float v_mps;
+    float w_rps;
+    TickType_t tick;
+} vel_cmd_t;
+
+typedef enum {
+    MOTOR_CMD_VELOCITY = 1,
+    MOTOR_CMD_SERVO,
+    MOTOR_CMD_PID,
+    MOTOR_CMD_FF,
+    MOTOR_CMD_STORE,
+    MOTOR_CMD_DUMP,
+    MOTOR_CMD_TELEMETRY,
+} motor_cmd_kind_t;
+
+typedef struct {
+    motor_cmd_kind_t kind;
+    union {
+        vel_cmd_t vel;
+        int16_t servo_deg;
+        struct {
+            uint8_t loop;
+            float value[3];
+        } tune;
+        float store_value;
+        uint8_t telemetry_hz;
+    } u;
+} motor_cmd_t;
+
+typedef enum {
+    MOTOR_URGENT_ESTOP = 1,
+    MOTOR_URGENT_CLEAR,
+} motor_urgent_kind_t;
+
+typedef struct {
+    motor_urgent_kind_t kind;
+} motor_urgent_t;
 
 /* ------------------------------------------------------------------ */
 
@@ -123,22 +183,31 @@ typedef struct {
     uint8_t kick;     /* 起步静摩擦补偿剩余周期数 */
 } wheel_t;
 
-typedef struct {
-    float v_mps;
-    float w_rps;
-    TickType_t tick;
-} vel_cmd_t;
-
 static motor_params_t params;
 static wheel_t wheel_l;
 static wheel_t wheel_r;
 static motor_servo_t servo;
 
 static QueueHandle_t cmd_queue;
+static QueueHandle_t urgent_queue;
+static TaskHandle_t motor_task_handle;
 static vel_cmd_t cmd;   /* 控制任务私有的最新指令快照 */
 
-static volatile uint8_t req;      /* 通信任务写、控制任务清 */
-static TickType_t req_tick;
+/* 以下状态全部由 motor 任务独占写；get_health() 在临界区里只读拷贝。 */
+static bool estop_latched;
+static bool watchdog_running;
+static uint8_t pending_store = REQ_NONE;
+static TickType_t pending_store_tick;
+static uint8_t telemetry_hz = HOST_TELEMETRY_HZ_DEFAULT;
+static bool telemetry_started;
+static TickType_t telemetry_last_tick;
+static uint32_t telemetry_sequence;
+static uint32_t telemetry_tx_drops;
+static uint32_t control_cycles;
+static uint32_t overruns;
+static uint32_t ctrl_max_late_ticks;
+static uint32_t estop_entries;
+static uint32_t reset_cause;
 
 /* ------------------------------------------------------------------ */
 /* 参数                                                                */
@@ -368,6 +437,19 @@ static void wheel_run(wheel_t *w, float cmd_rpm)
     motor_set_speed(w->motor, (int32_t)lroundf(duty));
 }
 
+/* 软件急停专用：不经过斜坡/PID，直接清空状态并让 TB6612 输出零占空比刹车。 */
+static void wheel_force_stop(wheel_t *w)
+{
+    pid_manual(&w->pid);
+    w->pid_on = false;
+    w->cmd = 0.0f;
+    w->target = 0.0f;
+    w->trim = 0.0f;
+    w->duty = 0.0f;
+    w->kick = 0u;
+    (void)motor_set_speed(w->motor, 0);
+}
+
 static void log_wheels(void)
 {
     const float l[5] = {
@@ -398,18 +480,151 @@ static bool chassis_stopped(void)
            fabsf(wheel_l.meas) < 5.0f && fabsf(wheel_r.meas) < 5.0f;
 }
 
+/* 通信任务投递命令；队列已存在后只由 motor 任务消费。 */
+static int submit_command(const motor_cmd_t *command)
+{
+    if (!command || !cmd_queue)
+        return ERR_STATE;
+    return xQueueSend(cmd_queue, command, 0) == pdTRUE ? ERR_OK : ERR_TIMEOUT;
+}
+
+static void apply_estop(TickType_t now)
+{
+    /* 先让硬件输出归零，再做日志/计数。 */
+    cmd.v_mps = 0.0f;
+    cmd.w_rps = 0.0f;
+    cmd.tick = now - (TickType_t)pdMS_TO_TICKS(CMD_TIMEOUT_MS + 1u);
+    wheel_force_stop(&wheel_l);
+    wheel_force_stop(&wheel_r);
+
+    if (!estop_latched) {
+        estop_latched = true;
+        estop_entries++;
+        (void)app_log_text("estop", "LATCHED");
+    }
+}
+
+static void apply_clear(TickType_t now)
+{
+    motor_cmd_t discarded;
+
+    if (!estop_latched) {
+        (void)app_log_text("estop", "ALREADY_CLEAR");
+        return;
+    }
+    if (!chassis_stopped()) {
+        (void)app_log_text("estop", "CLEAR_REJECT");
+        return;
+    }
+
+    /*
+     * 解除时丢弃此前积压的运动/配置命令。新速度必须在解除生效之后重新发送，
+     * 这样急停前的指令绝不会在解除后“复活”。
+     */
+    while (xQueueReceive(cmd_queue, &discarded, 0) == pdTRUE) {
+    }
+    cmd.v_mps = 0.0f;
+    cmd.w_rps = 0.0f;
+    cmd.tick = now - (TickType_t)pdMS_TO_TICKS(CMD_TIMEOUT_MS + 1u);
+    estop_latched = false;
+    (void)app_log_text("estop", "CLEARED");
+}
+
+static void process_urgent_commands(TickType_t now)
+{
+    motor_urgent_t urgent;
+
+    while (xQueueReceive(urgent_queue, &urgent, 0) == pdTRUE) {
+        if (urgent.kind == MOTOR_URGENT_ESTOP)
+            apply_estop(now);
+        else if (urgent.kind == MOTOR_URGENT_CLEAR)
+            apply_clear(now);
+    }
+}
+
+static void apply_pid_command(const motor_cmd_t *command)
+{
+    uint8_t loop = command->u.tune.loop;
+    params.wheel[loop].kp = command->u.tune.value[0];
+    params.wheel[loop].ki = command->u.tune.value[1];
+    params.wheel[loop].kd = command->u.tune.value[2];
+    wheel_apply(loop);
+    (void)app_log_text("param", "PID_OK");
+}
+
+static void apply_ff_command(const motor_cmd_t *command)
+{
+    uint8_t loop = command->u.tune.loop;
+    params.wheel[loop].ff = command->u.tune.value[0];
+    params.wheel[loop].deadband = command->u.tune.value[1];
+    wheel_apply(loop);
+    (void)app_log_text("param", "FF_OK");
+}
+
+static void process_motor_commands(TickType_t now)
+{
+    motor_cmd_t command;
+
+    while (xQueueReceive(cmd_queue, &command, 0) == pdTRUE) {
+        switch (command.kind) {
+        case MOTOR_CMD_VELOCITY:
+            /* 锁存期间不接收新速度；解除后也必须由上位机重新发送。 */
+            if (!estop_latched)
+                cmd = command.u.vel;
+            break;
+
+        case MOTOR_CMD_SERVO:
+            if (!estop_latched) {
+                int rc = motor_set_position(&servo.base, (uint16_t)command.u.servo_deg);
+                if (rc == ERR_OK) {
+                    const uint32_t value = (uint32_t)command.u.servo_deg;
+                    (void)app_log_u32("servo", &value, 1u);
+                }
+            }
+            break;
+
+        case MOTOR_CMD_PID:
+            apply_pid_command(&command);
+            break;
+
+        case MOTOR_CMD_FF:
+            apply_ff_command(&command);
+            break;
+
+        case MOTOR_CMD_STORE:
+            pending_store = (uint8_t)((int)command.u.store_value + REQ_LOAD);
+            pending_store_tick = now;
+            (void)app_log_text("param", "REQ");
+            break;
+
+        case MOTOR_CMD_DUMP:
+            log_params();
+            break;
+
+        case MOTOR_CMD_TELEMETRY:
+            telemetry_hz = command.u.telemetry_hz;
+            telemetry_started = false;
+            break;
+
+        default:
+            break;
+        }
+    }
+}
+
 /* Flash 读写几十毫秒：只在停车（或等待超时）后由控制任务执行，
  * 避免通信任务被卡住，也避免运动中丢控制。 */
-static void service_request(TickType_t now)
+static void service_store_request(TickType_t now)
 {
-    uint8_t r = req;
+    uint8_t r = pending_store;
 
     if (r == REQ_NONE)
         return;
-    if (!chassis_stopped() && (now - req_tick) < pdMS_TO_TICKS(2000u))
+    if (!chassis_stopped() &&
+        (now - pending_store_tick) < pdMS_TO_TICKS(2000u))
         return;
 
-    req = REQ_NONE;
+    pending_store = REQ_NONE;
 
     if (r == REQ_LOAD) {
         motor_params_t tmp;
@@ -431,6 +646,107 @@ static void service_request(TickType_t now)
     }
 }
 
+static int16_t clamp_i16(float value)
+{
+    if (value > 32767.0f)
+        return 32767;
+    if (value < -32768.0f)
+        return -32768;
+    return (int16_t)lroundf(value);
+}
+
+static void telemetry_service(TickType_t now, float v, float w, bool fresh)
+{
+    static uint8_t frame[UART_PROTO_MAX_FRAME];
+    uint8_t payload[HOST_TELEMETRY_PAYLOAD_SIZE];
+    uint16_t flags = 0u;
+    icm42688_data_t imu;
+    bool imu_valid;
+    uint16_t imu_age_ms = 0xFFFFu;
+    uint32_t period_ticks;
+
+    if (telemetry_hz == 0u || !uart3)
+        return;
+
+    period_ticks = pdMS_TO_TICKS(1000u / telemetry_hz);
+    if (period_ticks == 0u)
+        period_ticks = 1u;
+    if (telemetry_started && (TickType_t)(now - telemetry_last_tick) < period_ticks)
+        return;
+    telemetry_started = true;
+    telemetry_last_tick = now;
+
+    memset(&imu, 0, sizeof(imu));
+    imu_valid = icm42688_read(&imu);
+    uint32_t uptime_ms = (uint32_t)(((uint64_t)now * 1000u) /
+                                    (uint32_t)configTICK_RATE_HZ);
+
+    if (imu_valid) {
+        uint32_t age = (uint32_t)(uptime_ms - imu.timestamp_ms);
+        if (age <= TELEMETRY_IMU_MAX_AGE_MS) {
+            flags |= HOST_FLAG_IMU_VALID;
+            imu_age_ms = (uint16_t)age;
+        } else {
+            imu_valid = false;
+        }
+    }
+
+    if (estop_latched)
+        flags |= HOST_FLAG_ESTOP_LATCHED;
+    if (fresh && !estop_latched)
+        flags |= HOST_FLAG_CMD_FRESH;
+    if (watchdog_running)
+        flags |= HOST_FLAG_WATCHDOG_ENABLED;
+    if (watchdog_reset_caused_by_iwdg(reset_cause))
+        flags |= HOST_FLAG_RESET_WATCHDOG;
+    if (wheel_l.pid_on)
+        flags |= HOST_FLAG_LEFT_PID_ON;
+    if (wheel_r.pid_on)
+        flags |= HOST_FLAG_RIGHT_PID_ON;
+
+    const float vl_mps = wheel_l.meas * PI_F * WHEEL_D_M / 60.0f;
+    const float vr_mps = wheel_r.meas * PI_F * WHEEL_D_M / 60.0f;
+    const host_telemetry_t status = {
+        .flags = flags,
+        .mode = HOST_MODE_DIRECT,
+        .sequence = telemetry_sequence,
+        .uptime_ms = uptime_ms,
+        .estop_count = estop_entries,
+        .ctrl_overruns = overruns,
+        .ctrl_max_late_ms = (uint16_t)(ctrl_max_late_ticks > 0xFFFFu
+                                           ? 0xFFFFu
+                                           : ctrl_max_late_ticks),
+        .telemetry_hz = telemetry_hz,
+        .cmd_v_mm_s = clamp_i16(v * 1000.0f),
+        .cmd_w_mrad_s = clamp_i16(w * 1000.0f),
+        .meas_v_mm_s = clamp_i16((vl_mps + vr_mps) * 0.5f * 1000.0f),
+        .meas_w_mrad_s = clamp_i16((vr_mps - vl_mps) / TRACK_M * 1000.0f),
+        .meas_rpm_left = wheel_l.meas,
+        .meas_rpm_right = wheel_r.meas,
+        .target_rpm_left = clamp_i16(wheel_l.target),
+        .target_rpm_right = clamp_i16(wheel_r.target),
+        .duty_left = clamp_i16(wheel_l.duty),
+        .duty_right = clamp_i16(wheel_r.duty),
+        .yaw_deg = imu_valid ? imu.yaw : 0.0f,
+        .imu_age_ms = imu_age_ms,
+        .telemetry_drops = (uint16_t)(telemetry_tx_drops > 0xFFFFu
+                                          ? 0xFFFFu
+                                          : telemetry_tx_drops),
+    };
+
+    size_t payload_len = host_telemetry_pack(payload, sizeof(payload), &status);
+    if (payload_len != HOST_TELEMETRY_PAYLOAD_SIZE) {
+        telemetry_tx_drops++;
+    } else {
+        uint32_t size = uart_proto_pack_to(frame, sizeof(frame), HOST_DEVICE_ID,
+                                           UART_PROTO_CKSUM_CRC8, HOST_CMD_TELEMETRY,
+                                           payload, (uint32_t)payload_len);
+        if (size == 0u || uart_write_async(uart3, frame, size) < 0)
+            telemetry_tx_drops++;
+    }
+    telemetry_sequence++;
+}
+
 /* ------------------------------------------------------------------ */
 /* 任务                                                                */
 /* ------------------------------------------------------------------ */
@@ -443,21 +759,28 @@ static void motor_control_task(void *argument)
     (void)argument;
 
     for (;;) {
-        vel_cmd_t latest;
-
-        /* 指令用“覆盖写”队列，永远只保留最新一帧。 */
-        while (xQueueReceive(cmd_queue, &latest, 0) == pdTRUE)
-            cmd = latest;
-
         TickType_t now = xTaskGetTickCount();
-        bool fresh = (now - cmd.tick) <= pdMS_TO_TICKS(CMD_TIMEOUT_MS);
+        int32_t late_ticks = (int32_t)(now - last);
+
+        control_cycles++;
+        if (late_ticks > 0 && (uint32_t)late_ticks > ctrl_max_late_ticks)
+            ctrl_max_late_ticks = (uint32_t)late_ticks;
+        if (late_ticks >= CTRL_OVERRUN_TICKS)
+            overruns++;
+
+        /* 急停/解除优先于普通命令；解除会清空尚未执行的运动命令。 */
+        process_urgent_commands(now);
+        process_motor_commands(now);
+
+        bool fresh = !estop_latched &&
+                     (now - cmd.tick) <= pdMS_TO_TICKS(CMD_TIMEOUT_MS);
         float v = fresh ? cmd.v_mps : 0.0f;
         float w = fresh ? cmd.w_rps : 0.0f;
 
         wheel_sample(&wheel_l);
         wheel_sample(&wheel_r);
 
-        service_request(now);
+        service_store_request(now);
 
         /* 差速运动学：v_l = v - w*B/2，v_r = v + w*B/2 */
         const float half = TRACK_M * 0.5f;
@@ -471,6 +794,8 @@ static void motor_control_task(void *argument)
             log_wheels();
         }
 
+        telemetry_service(now, v, w, fresh);
+        watchdog_feed();
         vTaskDelayUntil(&last, pdMS_TO_TICKS(CTRL_PERIOD_MS));
     }
 }
@@ -482,6 +807,7 @@ int motor_control_init(void)
     if (cmd_queue)
         return ERR_STATE;
 
+    reset_cause = watchdog_capture_reset_cause();
     params_boot();
 
     rc = encoder_board_init();
@@ -505,40 +831,56 @@ int motor_control_init(void)
         return rc;
     (void)motor_set_position(&servo.base, SERVO_INIT_DEG);
 
-    cmd_queue = xQueueCreate(1u, sizeof(vel_cmd_t));
-    if (!cmd_queue)
-        return ERR_STATE;
-
-    if (xTaskCreate(motor_control_task, "motor", MOTOR_TASK_STACK_WORDS, NULL,
-                    MOTOR_TASK_PRIORITY, NULL) != pdPASS) {
-        vQueueDelete(cmd_queue);
+    cmd_queue = xQueueCreate(CMD_QUEUE_DEPTH, sizeof(motor_cmd_t));
+    urgent_queue = xQueueCreate(URGENT_QUEUE_DEPTH, sizeof(motor_urgent_t));
+    if (!cmd_queue || !urgent_queue) {
+        if (cmd_queue)
+            vQueueDelete(cmd_queue);
+        if (urgent_queue)
+            vQueueDelete(urgent_queue);
         cmd_queue = NULL;
+        urgent_queue = NULL;
         return ERR_STATE;
     }
+
+    if (xTaskCreate(motor_control_task, "motor", MOTOR_TASK_STACK_WORDS, NULL,
+                    MOTOR_TASK_PRIORITY, &motor_task_handle) != pdPASS) {
+        vQueueDelete(cmd_queue);
+        vQueueDelete(urgent_queue);
+        cmd_queue = NULL;
+        urgent_queue = NULL;
+        return ERR_STATE;
+    }
+
+    /* 任务创建成功后、调度器启动前启动看门狗。之后只有 motor 任务喂狗。 */
+    rc = watchdog_init(WATCHDOG_TIMEOUT_MS);
+    if (rc != ERR_OK)
+        return rc;
+    watchdog_running = watchdog_is_enabled();
 
     return ERR_OK;
 }
 
 int motor_control_handle_velocity(const uint8_t *payload, uint32_t len)
 {
-    if (!payload || len < 4u || !cmd_queue)
+    if (!payload || len != 4u)
         return ERR_INVAL;
 
     int16_t v_mm_s = (int16_t)((uint16_t)payload[0] | ((uint16_t)payload[1] << 8));
     int16_t w_mrad_s = (int16_t)((uint16_t)payload[2] | ((uint16_t)payload[3] << 8));
 
-    const vel_cmd_t latest = {
+    motor_cmd_t command = { .kind = MOTOR_CMD_VELOCITY };
+    command.u.vel = (vel_cmd_t) {
         .v_mps = clampf((float)v_mm_s / 1000.0f, -MAX_V_MPS, MAX_V_MPS),
         .w_rps = clampf((float)w_mrad_s / 1000.0f, -MAX_W_RPS, MAX_W_RPS),
         .tick = xTaskGetTickCount(),
     };
-
-    return xQueueOverwrite(cmd_queue, &latest) == pdPASS ? ERR_OK : ERR_TIMEOUT;
+    return submit_command(&command);
 }
 
 int motor_control_handle_servo(const uint8_t *payload, uint32_t len)
 {
-    if (!payload || len < 2u)
+    if (!payload || len != 2u)
         return ERR_INVAL;
 
     int16_t deg = (int16_t)((uint16_t)payload[0] | ((uint16_t)payload[1] << 8));
@@ -547,12 +889,35 @@ int motor_control_handle_servo(const uint8_t *payload, uint32_t len)
     if (deg > (int16_t)SERVO_MAX_DEG)
         deg = (int16_t)SERVO_MAX_DEG;
 
-    int rc = motor_set_position(&servo.base, (uint16_t)deg);
-    if (rc == ERR_OK) {
-        const uint32_t value = (uint32_t)deg;
-        (void)app_log_u32("servo", &value, 1u);
-    }
-    return rc;
+    motor_cmd_t command = { .kind = MOTOR_CMD_SERVO };
+    command.u.servo_deg = deg;
+    return submit_command(&command);
+}
+
+int motor_control_handle_estop(void)
+{
+    if (!urgent_queue)
+        return ERR_STATE;
+    const motor_urgent_t urgent = { .kind = MOTOR_URGENT_ESTOP };
+    return xQueueSend(urgent_queue, &urgent, 0) == pdTRUE ? ERR_OK : ERR_TIMEOUT;
+}
+
+int motor_control_handle_clear_estop(void)
+{
+    if (!urgent_queue)
+        return ERR_STATE;
+    const motor_urgent_t urgent = { .kind = MOTOR_URGENT_CLEAR };
+    return xQueueSend(urgent_queue, &urgent, 0) == pdTRUE ? ERR_OK : ERR_TIMEOUT;
+}
+
+int motor_control_handle_telemetry_config(const uint8_t *payload, uint32_t len)
+{
+    if (!payload || len != 1u || payload[0] > HOST_TELEMETRY_HZ_MAX)
+        return ERR_INVAL;
+
+    motor_cmd_t command = { .kind = MOTOR_CMD_TELEMETRY };
+    command.u.telemetry_hz = payload[0];
+    return submit_command(&command);
 }
 
 int motor_control_handle_text(motor_text_cmd_t cmd_id, const char *args, size_t len)
@@ -571,12 +936,12 @@ int motor_control_handle_text(motor_text_cmd_t cmd_id, const char *args, size_t 
             !in_range(v[3], 0.0f, KD_MAX))
             return ERR_INVAL;
 
-        params.wheel[loop].kp = v[1];
-        params.wheel[loop].ki = v[2];
-        params.wheel[loop].kd = v[3];
-        wheel_apply(loop);
-        app_log_text("param", "PID_OK");
-        return ERR_OK;
+        motor_cmd_t command = { .kind = MOTOR_CMD_PID };
+        command.u.tune.loop = loop;
+        command.u.tune.value[0] = v[1];
+        command.u.tune.value[1] = v[2];
+        command.u.tune.value[2] = v[3];
+        return submit_command(&command);
     }
 
     case MOTOR_TEXT_FF: {
@@ -589,11 +954,11 @@ int motor_control_handle_text(motor_text_cmd_t cmd_id, const char *args, size_t 
             !in_range(v[2], 0.0f, DEADBAND_MAX))
             return ERR_INVAL;
 
-        params.wheel[loop].ff = v[1];
-        params.wheel[loop].deadband = v[2];
-        wheel_apply(loop);
-        app_log_text("param", "FF_OK");
-        return ERR_OK;
+        motor_cmd_t command = { .kind = MOTOR_CMD_FF };
+        command.u.tune.loop = loop;
+        command.u.tune.value[0] = v[1];
+        command.u.tune.value[1] = v[2];
+        return submit_command(&command);
     }
 
     case MOTOR_TEXT_STORE: {
@@ -602,19 +967,46 @@ int motor_control_handle_text(motor_text_cmd_t cmd_id, const char *args, size_t 
         if (v[0] < 0.0f || v[0] > 2.0f || v[0] != (float)(int)v[0])
             return ERR_INVAL;
 
-        req = (uint8_t)((int)v[0] + REQ_LOAD);   /* 0→LOAD 1→SAVE 2→DEFAULT */
-        req_tick = xTaskGetTickCount();
-        app_log_text("param", "REQ");
-        return ERR_OK;
+        motor_cmd_t command = { .kind = MOTOR_CMD_STORE };
+        command.u.store_value = v[0];
+        return submit_command(&command);
     }
 
     case MOTOR_TEXT_DUMP:
         if (len != 0u && !parse_floats(args, len, v, 1u))
             return ERR_INVAL;
-        log_params();
-        return ERR_OK;
+        else {
+            const motor_cmd_t command = { .kind = MOTOR_CMD_DUMP };
+            return submit_command(&command);
+        }
 
     default:
         return ERR_INVAL;
     }
+}
+
+int motor_control_get_health(motor_control_health_t *out)
+{
+    if (!out)
+        return ERR_INVAL;
+    if (!motor_task_handle)
+        return ERR_STATE;
+
+    taskENTER_CRITICAL();
+    out->control_cycles = control_cycles;
+    out->overruns = overruns;
+    out->estop_count = estop_entries;
+    out->telemetry_sequence = telemetry_sequence;
+    out->telemetry_tx_drops = telemetry_tx_drops;
+    out->reset_cause = reset_cause;
+    out->ctrl_max_late_ms = (uint16_t)(ctrl_max_late_ticks > 0xFFFFu
+                                           ? 0xFFFFu
+                                           : ctrl_max_late_ticks);
+    out->telemetry_hz = telemetry_hz;
+    out->estop_latched = estop_latched ? 1u : 0u;
+    out->watchdog_enabled = watchdog_running ? 1u : 0u;
+    taskEXIT_CRITICAL();
+
+    out->stack_free_words = (uint32_t)uxTaskGetStackHighWaterMark(motor_task_handle);
+    return ERR_OK;
 }

@@ -59,6 +59,8 @@ static int motor_tb6612_set_speed(motor_base_t *me, int32_t val)
         tim_set_duty(self->tim, 
             self->pwm_channel, (uint32_t)(-(int64_t)val));
     } else {
+        /* 刹车前先把比较值清零，避免方向引脚切到刹车后仍留着旧占空比。 */
+        tim_set_duty(self->tim, self->pwm_channel, 0u);
         motor_tb6612_brake(me);
     }
     return ERR_OK;

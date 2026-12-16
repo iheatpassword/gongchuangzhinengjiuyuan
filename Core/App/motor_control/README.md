@@ -1,222 +1,128 @@
-# 上位机运动控制说明（motor_control）
+# 底盘运动控制说明（motor_control）
 
-本文说明上位机如何给底盘发运动指令、指令的字节格式、下位机的响应，以及调参和日志。对应代码在 `Core/App/motor_control/`。
-
----
+> 2026-12-16 A 批已落地：锁存软件急停、USART3 遥测、诊断计数、看门狗与栈溢出保护。**完整协议/遥测字段表/CLI 以 [tools/host/README.md](../../../tools/host/README.md) 为上位机真源**；C 协议常量在 [`log/host_protocol.h`](../log/host_protocol.h)。本页说明模块职责与使用要点。
 
 ## 1. 模块职责
 
 ```
-上位机 ──USART3──▶ comm 任务（comm.c）
-                     │  0x01 二进制帧 → motor_control_handle_velocity()
-                     ▼
-              motor 任务（10 ms，优先级 5）
-                 ├─ encoder_update() → 实测 rpm
-                 ├─ 差速运动学 v,w → 左右轮目标 rpm
-                 ├─ 双轮 PID（前馈 + 补偿）
-                 └─ motor_set_speed() → PWM
+USART3 二进制帧 ─▶ comm 任务：解析/校验/入队（不碰硬件、不改共享参数）
+                         │
+                         ├─ 普通队列：速度、舵机、pid/ff、store/dump、遥测频率
+                         └─ 紧急队列：0x03 急停 / 0x04 解除（独立，不被速度淹没）
+                                         ▼
+motor 任务（10 ms，优先级 5，唯一所有者）
+  ├─ 优先处理急停/解除 → 强制零目标/零补偿/零 CCR
+  ├─ 消费普通命令：锁存中丢弃速度、舵机；调参/存储等由本任务落到状态
+  ├─ encoder_update → 低通实测 rpm
+  ├─ 差速运动学 v,w → 左右目标 rpm → 斜坡 → 增量式 PID + 前馈/补偿 → PWM
+  ├─ 50 Hz 文本 pid_l/pid_r；默认 20 Hz USART3 遥测 0x81
+  ├─ 停车后执行待处理 Flash 请求
+  └─ 最后喂 IWDG
 ```
 
-- 只做轮速闭环，**不含 IMU 航向融合**。
-- 上电默认停车，收到第一帧有效 `0x01` 才开始动。
-- 300 ms 没有新指令自动停车（fail-safe）。
+- 只做轮速内环，**不含 IMU 航向融合**；yaw 现在只进遥测/诊断，不参与控制。
+- `comm` 只解析和投递。`motor` 任务是两轮、舵机、调参参数、待执行存储请求的唯一写者；`motor_control_get_health()` 供 `stat` 在短临界区读快照。
+- 上电默认零目标；收到有效速度后先经过 1500 rpm/s 斜坡；IWDG 启动后只有 `motor` 任务每周期喂狗。
 
----
+## 2. 串口分工与帧格式
 
-## 2. 通信链路
+| 口 | 波特/格式 | 对端 | 内容 |
+|---|---|---|---|
+| USART3 PD8 TX/PD9 RX | 115200 8N1 TTL | 上位机 USB-TTL | 下行 0x01–0x05，上行 0x81 遥测/0xFF 错帧 |
+| USART1 PA9 TX/PA10 RX | 115200 8N1 TTL | HORCO 的 COM30/USB-TTL | 文本命令、所有文本日志；不解析二进制控制 |
+| USART2 PD5/PD6 | 115200 8N1 | 汇电籽-601 | 姿态输入，只读 |
 
-| 项目 | 当前值 |
+USART3 帧沿用 `uart_protocol`：
+
+```
+AA 55 | DEV=01 | CMD | LEN | PAYLOAD[LEN] | CKSUM
+```
+
+- 多字节字段小端；LEN 最大 64；CKSUM=CRC-8/SMBUS(poly 0x07, init 0)，覆盖 `DEV..PAYLOAD`。
+- 发送端整帧写出；LEN 现在要求与命令严格匹配，旧的非规范超长 payload 会被拒绝。
+- 未知 CMD 或 LEN 非法，回 `AA 55 01 FF 01 <原CMD> CRC8`。0x01/0x02 成功依然无专门 ACK，要确认实际动作请用遥测。
+
+## 3. 下行命令
+
+| CMD | LEN | Payload | 说明 |
+|---:|---:|---|---|
+| 0x01 | 4 | `int16 v_mm_s, int16 w_mrad_s` | 线速度 mm/s（+前进）、角速度 mrad/s（+逆时针）；固件钳到 ±1000 / ±3000 |
+| 0x02 | 2 | `int16 angle_deg` | 舵机 0–180°，超范围钳位；经 motor 任务执行，锁存中丢弃 |
+| 0x03 | 0 | 无 | 锁存软件急停 |
+| 0x04 | 0 | 无 | 静止时解除急停，不恢复旧速度 |
+| 0x05 | 1 | `uint8 hz` | 遥测频率 0（关）或 1–50 Hz，默认 20 Hz |
+
+`0x01` 必须周期发送（建议 50 Hz）。**300 ms** 没有新帧 → 有效指令变为零 → 正常斜坡减速并刹车（这是普通断流超时，不是急停）。
+`0x04`/文本 `clear` 是否成功看遥测 flags；遥控调参等待期请优先用遥测/CSV，不要只靠 USART1 文本日志，因为日志队列仍可能在拥塞时丢行（`stat` 可查看计数）。
+
+示例帧（旧示例校验值保留）：
+
+| 动作 | 完整帧 HEX |
 |---|---|
-| 上位机串口 | **USART3**（PD8/PD9），115200 8N1，`comm` 任务从这里收指令 |
-| 日志串口 | USART1（控制台），`pid_l`/`pid_r`/`imu`/`param:` 等只从这里输出 |
-| 设备 ID | `DEV = 0x01`（也接受广播 `0xFF`） |
-| 校验 | CRC-8/SMBUS，poly=0x07，init=0x00，覆盖 `DEV + CMD + LEN + PAYLOAD` |
-
-**具体哪些流量走哪个口：**
-
-| 方向 | 内容 | 串口 |
-|---|---|---|
-| 上位机 → 板 | 二进制 `0x01`（速度）、`0x02`（舵机） | **USART3** |
-| 板 → 上位机 | 二进制应答，目前只有 `0xFF`（未知命令/校验失败） | **USART3** |
-| 调试台 → 板 | 文本命令 `pid` / `ff` / `store` / `dump` / `stat` / `imu` / `cal` / `help` | **USART1** |
-| 板 → 调试台 | 全部文本日志与回显：`pid_l`/`pid_r`（50 Hz）、`imu`（1 Hz）、`servo:`、`param:*`、`help:`、`stat:`、`console:ERR` | **USART1** |
-
-也就是：**二进制指令走上位机口 USART3，文本命令和它们的回显走调试口 USART1，周期日志也走 USART1。**
-
----
-
-## 3. 帧格式
-
-```
-+------+------+------+-----+-----+----------------+-------+
-| 0xAA | 0x55 | DEV  | CMD | LEN |   PAYLOAD[LEN] | CKSUM |
-+------+------+------+-----+-----+----------------+-------+
-```
-
-- 多字节字段**小端**（低字节在前）。
-- `LEN` 最大 64。
-- 校验覆盖从 `DEV` 到最后一个 payload 字节。
-
----
-
-## 4. `0x01` 速度指令
-
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `v` | `int16` | 线速度，mm/s，前进为正 |
-| `w` | `int16` | 角速度，mrad/s，逆时针（左转）为正 |
-
-- `LEN = 4`。
-- 固件限幅：`|v| ≤ 1000 mm/s`（1 m/s）、`|w| ≤ 3000 mrad/s`（3 rad/s），超出的部分直接截断，不报错。
-- **必须持续发送**：建议 50 Hz；超过 300 ms 没有新帧，目标自动归零并刹车。所以"发一帧就走一下"只会动 0.3 s 左右。
-
-### 示例帧（可直接用串口助手按 HEX 发）
-
-| 动作 | 帧 |
-|---|---|
-| 停车 | `AA 55 01 01 04 00 00 00 00 79` |
+| 速度归零 | `AA 55 01 01 04 00 00 00 00 79` |
 | 前进 200 mm/s | `AA 55 01 01 04 C8 00 00 00 63` |
-| 后退 200 mm/s | `AA 55 01 01 04 38 FF 00 00 4B` |
+| 前进 300 mm/s + 左转 500 mrad/s | `AA 55 01 01 04 2C 01 F4 01 73` |
 | 原地左转 1000 mrad/s | `AA 55 01 01 04 00 00 E8 03 9B` |
 | 原地右转 1000 mrad/s | `AA 55 01 01 04 00 00 18 FC 7C` |
-| 前进+左转 | `AA 55 01 01 04 2C 01 F4 01 73` |
-
-> 这些帧只够动约 0.3 s（超时保护）。连续运动请用脚本按 50 Hz 重发。
-
-### 错误应答
-
-解析失败（CRC/长度/DEV 不对）或未知命令时，下位机回：
-
-```
-AA 55 01 FF 01 <原 CMD> CRC8
-```
-
-`0x01` 的 payload 长度不足 4 字节也按未知命令处理。
-
-### `0x02` 舵机角度
-
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `angle` | `int16` | 舵机角度，0~180°，超出范围按端点钳位 |
-
-- `LEN = 2`。
-- 执行后日志回显 `servo:<角度>`，便于上位机确认。
-- 上电默认转到 90°（中位），避免直接甩到 0° 撞限位。
-- TIM4_CH1（PD12）已按 50 Hz 配置，脉宽映射：0° = 0.5 ms，180° = 2.5 ms。
-
-| 动作 | 帧 |
-|---|---|
-| 舵机 0° | `AA 55 01 02 02 00 00 98` |
-| 舵机 45° | `AA 55 01 02 02 2D 00 DF` |
 | 舵机 90° | `AA 55 01 02 02 5A 00 16` |
-| 舵机 135° | `AA 55 01 02 02 87 00 45` |
-| 舵机 180° | `AA 55 01 02 02 B4 00 83` |
+| 锁存急停 | `AA 55 01 03 00 54` |
+| 解除急停 | `AA 55 01 04 00 3F` |
+| 遥测 20 Hz | `AA 55 01 05 01 14 AF` |
+| 遥测关闭 | `AA 55 01 05 01 00 C3` |
 
----
+## 4. 软件急停（A 批核心）
 
-## 5. 文本调参命令（与二进制共用同一串口）
+- **入口**：USART3 `0x03` 或 USART1 文本 `stop`。进入独立紧急队列，motor 任务每 10 ms 周期首先处理。
+- **进入**：清 `cmd`（v=w=0、时间戳作废）；对两轮直接 `pid_manual`、清 `target/trim/duty/kick/cmd`，`motor_set_speed(0)`——TIM CCR 写 0，TB6612 刹车；**不走正常减速斜坡**。锁存标志 `estop_latched=1`；`estop_count` 每次进入只加一，重复 stop 不重复计数，也不重复刷 `estop:LATCHED`。
+- **锁存期间**：新的 0x01/0x02 被丢弃；允许读/调参/dump/遥测配置。舵机保持最后位置，不断电、不自动回中；软件急停也不切断电源。
+- **解除**：`clear` 或 `0x04`。只有两轮实测低通 rpm 绝对值均 <5 且目标为零时才生效；否则保持锁存并回 `estop:CLEAR_REJECT`。成功时先排空普通队列积压命令，再清锁定并回 `estop:CLEARED`。旧速度不会复活：**解除生效后必须由上位机发一个新速度帧**。
+- **不是安全回路**：只覆盖控制任务正常运行时的软件停车；控制任务挂死由 IWDG（标称约 2 s）兜底复位，但复位后电机引脚为复位输入态，实际驱动板是否可靠停止需按实车上下拉/断电波形验收。最终安全仍是独立切断动力。
 
-ASCII 行，`\n` 结尾，单行不超过 64 字节。VOFA+ 的 MotorParams 控件可直接发。
+`stop`/`clear` 经 comm 入队，本身回显异步：以 `estop:LATCHED/CLEARED/CLEAR_REJECT` 与遥测 flags 为准；`console:ERR` 仅代表参数/入队失败。
 
-| 命令 | 格式 | 例子 | 回显 |
-|---|---|---|---|
-| `pid` | `pid:<loop>,<kp>,<ki>,<kd>` | `pid:0,4,15,0` | `param:PID_OK` |
-| `ff` | `ff:<loop>,<kff>,<deadband>` | `ff:0,3.2,90` | `param:FF_OK` |
-| `store` | `store:<0\|1\|2>` | `store:1` | `param:LOADED/SAVED/DEFAULT` |
-| `dump` | `dump`（参数可省略） | `dump` | `param_l:...` / `param_r:...` |
+## 5. 文本调参（USART1，不是 USART3）
 
-- `loop`：`0` = 左轮，`1` = 右轮（与 `motor_params_t` 的数组下标一致）。
-- 范围：`kp ≤ 20`、`ki ≤ 200`、`kd ≤ 1`、`kff ≤ 10`、`deadband ≤ 300`；越界或格式错误回 `console:ERR`。
-- `pid`/`ff` **立即生效**；`store` 在停车后执行（最多等 2 s），避免运动中擦写 Flash。
-- 参数存 W25Q128（版本 `0x4D01` + CRC），上电自动加载；无记录用默认值 `kp=3, ki=12, kd=0, kff=3, deadband=80`。
+ASCII 行 `\n` 结尾，单行 ≤64 B，小写。
 
-`dump` 输出：
-
-```
-param_l:<kp>,<ki>,<kd>,<kff>,<deadband>
-param_r:<kp>,<ki>,<kd>,<kff>,<deadband>
-```
-
----
-
-## 6. 上行日志
-
-| 日志 | 频率 | 字段 |
+| 命令 | 例子 | 说明 |
 |---|---|---|
-| `pid_l` | 50 Hz | `target_rpm, meas_rpm, trim, duty, count` |
-| `pid_r` | 50 Hz | 同上 |
-| `param_l` / `param_r` | 按需（`dump`） | `kp,ki,kd,kff,deadband` |
-| `param:<状态>` | 事件 | `LOADED/DEFAULT/SAVED/LOAD_FAIL/SAVE_FAIL/REQ` |
+| `pid:<loop>,<kp>,<ki>,<kd>` | `pid:0,4,15,0` | 0=左 1=右；校验后入普通队列，由 motor 任务生效，回 `param:PID_OK` |
+| `ff:<loop>,<kff>,<deadband>` | `ff:0,3.2,90` | 同上，回 `param:FF_OK` |
+| `store:<0\|1\|2>` | `store:1` | 0=Flash 加载、1=保存、2=恢复默认；任务回 `param:REQ` 后停车/最多等 2 s 再执行，结果 `param:LOADED/SAVED/DEFAULT/*_FAIL` |
+| `dump[:0]` | `dump` | 由 motor 任务输出当前参数，异步于命令行回显 |
+| `stop` | `stop` | 锁存急停 |
+| `clear` | `clear` | 请求解除 |
+| `stat` | `stat` | 诊断，字段见顶层 README §5.4 |
+| `imu` / `cal` / `help` | — | 601 观测/校准/帮助（`cal` 不自动停车，校准约 5 s 期间必须静止） |
 
-- `target` 是斜坡后的目标，`meas` 是一阶低通后的实测，`trim` 是 PID 补偿，`duty` 是最终 PWM（±1000 = ±100%），`count` 是累计编码器计数（60000 = 输出轴 1 圈）。
-- 50 Hz × 2 行约 3.5 kB/s，115200 下够用；日志是文本，带 `pid_l:` 前缀。
+合法范围：`kp≤20, ki≤200, kd≤1, kff≤10, deadband≤300`；`loop` 必须恰为 0 或 1。参数默认 `kp=3, ki=12, kd=0, ff=3, deadband=80`，Flash 版本 `0x4D01`，上电自动尝试加载。`store:1` 完成后不要立即断电；`store:2` 仅恢复 RAM 默认，需再 `store:1` 才写 Flash。
 
----
+A 批已去掉 `req/req_tick` 跨任务写法；所有写入都在 motor 任务内顺序完成。极端突发（队列满）命令返回 `ERR_TIMEOUT`，comm 以 `console:ERR`/0xFF 体现。
 
-## 7. 运动学与参数
+## 6. 上行遥测与日志
 
-```
-v_l = v − w·B/2        v_r = v + w·B/2
-rpm = v_wheel · 60 / (π·D)
-```
+- **USART3 遥测 0x81**：默认 20 Hz，56 B payload，v1。完整字段/偏移/flags 与 Python 解码见 [tools/host/README.md](../../../tools/host/README.md#4-上行遥测-0x81板--pc)。它包含有效指令、实测速度、左右目标 rpm/占空比、yaw/有效年龄、急停、看门狗复位等；是后续调底盘的主观测数据。
+- **USART1 文本**：`pid_l:`/`pid_r:` 50 Hz，5 个 float：`target_rpm, meas_rpm, trim, duty, count`；`imu:` 1 Hz，`yaw,pitch,roll`；另有 `param:*`、`servo:<deg>`、`estop:*`、`proto:ERR`（最多每秒一条，之后合并计数）。`app_log` 队列已从 8 扩到 16，最终台架 `log_stats.dropped=0`，但极端洪泛仍可能丢，`stat` 的 `log_stats`/`heap_stats` 可观测；调参精确记录请用遥测/CSV。
+- `stat` 新增 `imu_stats/log_stats/ctrl_stats/reset_cause/task_stack/heap_stats/proto_stats`；`ctrl_stats` 含 overrun 次数、最大迟到 ms、急停次数、遥测序号/失败数。字段顺序见顶层 README §5.4。
 
-| 参数 | 当前值 | 说明 |
-|---|---:|---|
-| `WHEEL_D_M` | 0.047 m | 履带有效滚动直径 |
-| `TRACK_M` | 0.177 m | 左右履带接地中心距 |
-| `COUNTS_PER_REV` | 60000 | 500 线 × 4 倍频 × 30 减速比 |
+## 7. 运动学与原有速度环（未改增益/机械参数）
 
-速度上限约 `400 rpm × π × 0.047 / 60 ≈ 0.98 m/s`，所以 `v` 实用范围 ±1000 mm/s。
-
----
-
-## 8. 行为与安全
-
-- **起步**：目标按 1500 rpm/s 斜坡上升；前 150 ms 开环叠加 80 PWM 克服静摩擦，然后切闭环。
-- **停车**：目标 <1 rpm 时 PID 退出手动模式，PWM 归零（TB6612 刹车）。
-- **超时**：300 ms 无新帧 → 目标归零 → 刹车。
-- **限幅**：`v`、`w`、单轮 rpm、PID 补偿、最终 PWM 全部有限幅。
-
----
-
-## 9. Python 发送示例
-
-```python
-import struct, time, serial
-
-def crc8(data):
-    c = 0
-    for b in data:
-        c ^= b
-        for _ in range(8):
-            c = ((c << 1) ^ 0x07) & 0xFF if c & 0x80 else (c << 1) & 0xFF
-    return c
-
-def vel(v_mm_s, w_mrad_s):
-    body = bytes([0x01, 0x01, 0x04]) + struct.pack('<hh', v_mm_s, w_mrad_s)
-    return b'\xAA\x55' + body + bytes([crc8(body)])
-
-ser = serial.Serial('COM7', 115200, timeout=0.1)   # 上位机接 USART3 的串口
-ser.write(vel(0, 0))
-try:
-    while True:               # 50 Hz 持续发送，否则 300 ms 后自动停车
-        ser.write(vel(200, 0))
-        time.sleep(0.02)
-except KeyboardInterrupt:
-    for _ in range(5):
-        ser.write(vel(0, 0))
-        time.sleep(0.02)
-```
-
----
-
-## 10. 常见问题
-
-| 现象 | 排查 |
+| 参数 | 当前值 |
 |---|---|
-| 完全不动 | 帧的 DEV 是否为 `0x01`、LEN 是否为 4、CRC 是否覆盖 `DEV..payload`；是否 300 ms 内没重发 |
-| 动一下就停 | 只发了一帧，超时保护生效；改成 50 Hz 循环 |
-| 速度比预期慢/快 | 检查 `WHEEL_D_M`；用"直线定距"复核 |
-| 转向角度不对 | 检查 `TRACK_M`，用"原地转 360°"复核 |
-| 串口回 `console:ERR` | 文本命令参数个数/范围不对 |
-| 想换回控制台调试 | 改 `comm.c` 里的 `#define COMM_UART uart3` 即可（一行） |
+| 控制周期 | 10 ms（100 Hz） |
+| 轮径 `WHEEL_D_M` / 轨距 `TRACK_M` | 0.047 m / 0.177 m（实测名义值） |
+| 编码器 `COUNTS_PER_REV` | 60000（500线×4×30） |
+| 限幅 | v ±1.0 m/s、w ±3.0 rad/s、单轮 ±400 rpm、PWM ±1000 |
+| 斜坡 | 目标 1500 rpm/s |
+| 起步补偿 | 前 15 个周期（150 ms）开环给 ff·target + deadband，之后增量 PID |
+| 实测低通 | α=0.4，近零(<0.01 rpm)归零 |
+
+`v_l = v − wB/2`，`v_r = v + wB/2`；`rpm = v_wheel·60/(πD)`；遥测 `meas_v/meas_w` 用左右轮低通实测反算，用名义轮径/轨距，未经定位标定。底盘调参建议先低速、架空，再落地；速度内环 PID 当前与 A 批前相同。
+
+A 批新增的 `motor_control_get_health()`/遥测中 `meas_w` 是编码器换算式观测；**不是陀螺仪测得角速度**。601 yaw 也尚未加入航向闭环。
+
+## 8. 后续 B 批方向（底盘调稳后）
+
+1. 用遥测/CSV 实测定量：静止 yaw 噪声/漂移、手动转车 yaw 比例与 0/360 跨零、阶跃速度实际曲线与打滑。
+2. 再实现航向保持（IMU 有效才允许，超期受控停车）、定距/定角运动原语及状态码。不要直接凭空拟合增益。
+3. 之后才接舵机“抬抛物线框”的标定/动作编排与目标识别；舵机当前只是原有 0x02 直写角度，由 motor 任务异步执行。

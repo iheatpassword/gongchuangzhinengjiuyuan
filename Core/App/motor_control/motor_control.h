@@ -9,24 +9,20 @@
 /*
  * 底盘运动学分解 + 双轮速度闭环。
  *
- * 下行（暂时走 USART1 的控制台协议，之后换专用上位机串口时只改通信层）：
- *   CMD 0x01，payload = int16 v_mm_s, int16 w_mrad_s（小端，4 字节）
- *     v：小车前进为正，单位 mm/s
- *     w：逆时针（左转）为正，单位 mrad/s
- *   CMD 0x02，payload = int16 angle_deg（小端，2 字节）
- *     舵机角度，0~180°，超出范围按端点钳位
+ * USART3 二进制协议（命令码/遥测布局见 log/host_protocol.h）。
+ * 本模块的 motor 任务是电机、舵机、调参参数和存储请求的唯一拥有者：
+ * comm 任务只做解析/校验，然后投递命令，不直接改共享状态或写硬件。
  *
- * 上行（日志，供串口助手 / VOFA+ 调参）：
- *   pid_l:<target_rpm>,<meas_rpm>,<trim>,<duty>,<count>
- *   pid_r:<target_rpm>,<meas_rpm>,<trim>,<duty>,<count>
- *
- * 文本调参（VOFA+ MotorParams 控件可直接发）：
- *   pid:<0|1>,<kp>,<ki>,<kd>      0=左轮 1=右轮，立即生效
- *   ff:<0|1>,<kff>,<deadband>     前馈增益与起步补偿
+ * USART1 文本命令：
+ *   pid:<0|1>,<kp>,<ki>,<kd>      0=左轮 1=右轮；入队后由电机任务生效
+ *   ff:<0|1>,<kff>,<deadband>     前馈增益与起步补偿；入队后生效
  *   store:<0|1|2>                 0=从 Flash 加载 1=保存 2=恢复默认
- *   dump[:0]                      打印当前参数
+ *   dump[:0]                      由电机任务打印当前参数
+ *   stop                          锁存软件急停（等同二进制 0x03）
+ *   clear                         解除急停（静止时才生效，等同 0x04）
  *
- * 参数在停车时保存到 W25Q128；上电自动加载，没有记录则用默认值。
+ * 急停是锁存的软件状态：进入后立即输出 0 目标/0 占空比，并丢弃速度与舵机
+ * 运动命令；解除不会恢复旧速度。软件急停不是独立安全回路，不能代替断电。
  * 本模块只做轮速闭环，不含 IMU 航向融合。
  */
 
@@ -37,15 +33,42 @@ typedef enum {
     MOTOR_TEXT_DUMP,
 } motor_text_cmd_t;
 
+typedef struct {
+    uint32_t control_cycles;
+    uint32_t overruns;
+    uint32_t estop_count;
+    uint32_t telemetry_sequence;
+    uint32_t telemetry_tx_drops;
+    uint32_t reset_cause;
+    uint32_t stack_free_words;
+    uint16_t ctrl_max_late_ms;
+    uint16_t telemetry_hz;
+    uint8_t estop_latched;
+    uint8_t watchdog_enabled;
+} motor_control_health_t;
+
 int motor_control_init(void);
 
-/* 通信层调用：校验并投递一帧 0x01 速度指令。返回 ERR_OK 表示已接受。 */
+/* 通信层调用：校验并投递一帧 0x01 速度指令。返回 ERR_OK 表示已入队。 */
 int motor_control_handle_velocity(const uint8_t *payload, uint32_t len);
 
 /* 通信层调用：0x02 舵机角度指令（int16 度，0~180）。 */
 int motor_control_handle_servo(const uint8_t *payload, uint32_t len);
 
+/* 通信层调用：0x03 锁存急停 / 0x04 解除急停。返回 ERR_OK 表示已入急停队列。 */
+int motor_control_handle_estop(void);
+int motor_control_handle_clear_estop(void);
+
+/* 通信层调用：0x05 遥测频率，payload[0]=Hz（0=关闭，最大 50）。 */
+int motor_control_handle_telemetry_config(const uint8_t *payload, uint32_t len);
+
 /* 通信层调用：文本调参命令。args 指向 ':' 之后的内容，不带换行。 */
 int motor_control_handle_text(motor_text_cmd_t cmd, const char *args, size_t len);
+
+/*
+ * 供 stat/诊断读取的一致快照。仅由控制任务写业务状态，这里用短临界区拷贝。
+ * stack_free_words 为电机任务的剩余栈（单位：word，越大越空闲）。
+ */
+int motor_control_get_health(motor_control_health_t *out);
 
 #endif /* MOTOR_CONTROL_H */

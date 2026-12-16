@@ -78,6 +78,12 @@ Desktop.ini
 *.orig
 *.rej
 
+# ---------- Python 上位机工具 ----------
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
 # ---------- 工具链 / 生成器本地状态 ----------
 mx.scratch
 .mxproject.bak
@@ -86,4 +92,3 @@ mx.scratch
 saiTi/
 硬件/
 归档/
-

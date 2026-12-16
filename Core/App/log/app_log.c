@@ -7,6 +7,10 @@
 
 typedef enum { LOG_F32, LOG_U32, LOG_U8, LOG_TEXT } log_type_t;
 
+/* 100 行/s 的 pid 日志之上，stat 一次会突发约 10 行；A 批把队列从 8 增到 16，
+ * 给诊断突发留余量。堆余量由 stat 的 heap_stats 可观测。 */
+#define APP_LOG_QUEUE_DEPTH 16u
+
 typedef struct {
     char tag[24];
     log_type_t type;
@@ -20,6 +24,11 @@ typedef struct {
 } log_item_t;
 
 static QueueHandle_t messages;
+static TaskHandle_t s_log_task;
+static volatile uint32_t s_enqueued;
+static volatile uint32_t s_dropped;
+static volatile uint32_t s_format_errors;
+static volatile uint32_t s_send_errors;
 
 static int enqueue(const char *tag, log_item_t *item)
 {
@@ -29,7 +38,12 @@ static int enqueue(const char *tag, log_item_t *item)
         strpbrk(tag, ":\r\n"))
         return ERR_INVAL;
     strcpy(item->tag, tag);
-    return xQueueSend(messages, item, 0) == pdTRUE ? ERR_OK : ERR_TIMEOUT;
+    if (xQueueSend(messages, item, 0) == pdTRUE) {
+        __atomic_fetch_add(&s_enqueued, 1u, __ATOMIC_RELAXED);
+        return ERR_OK;
+    }
+    __atomic_fetch_add(&s_dropped, 1u, __ATOMIC_RELAXED);
+    return ERR_TIMEOUT;
 }
 
 int app_log_f32(const char *tag, const float *values, size_t count)
@@ -114,10 +128,12 @@ static void log_task(void *arg)
     for (;;) {
         if (xQueueReceive(messages, &item, portMAX_DELAY) == pdTRUE) {
             size_t size = format_line(&item, line);
-            if (size) {
-                /* 优先走串口异步发送队列（不阻塞日志任务）；队列不可用时退回同步发送。 */
-                if (uart_write_async(uart, (const uint8_t *)line, size) < 0)
-                    (void)uart_send(uart, (const uint8_t *)line, size);
+            if (!size) {
+                __atomic_fetch_add(&s_format_errors, 1u, __ATOMIC_RELAXED);
+            } else if (uart_write_async(uart, (const uint8_t *)line, size) < 0) {
+                /* 异步队列不可用时退回同步发送；两条路径都失败才计错误。 */
+                if (uart_send(uart, (const uint8_t *)line, size) < 0)
+                    __atomic_fetch_add(&s_send_errors, 1u, __ATOMIC_RELAXED);
             }
         }
     }
@@ -129,13 +145,31 @@ int app_log_init(uart_base_t *uart)
         return ERR_INVAL;
     if (messages)
         return ERR_STATE;
-    messages = xQueueCreate(8, sizeof(log_item_t));
+    messages = xQueueCreate(APP_LOG_QUEUE_DEPTH, sizeof(log_item_t));
     if (!messages)
         return ERR_STATE;
-    if (xTaskCreate(log_task, "log", 768, uart, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+    if (xTaskCreate(log_task, "log", 768, uart, tskIDLE_PRIORITY + 1, &s_log_task) != pdPASS) {
         vQueueDelete(messages);
         messages = NULL;
         return ERR_STATE;
     }
     return ERR_OK;
+}
+
+int app_log_get_stats(app_log_stats_t *out)
+{
+    if (!out)
+        return ERR_INVAL;
+    taskENTER_CRITICAL();
+    out->enqueued = s_enqueued;
+    out->dropped = s_dropped;
+    out->format_errors = s_format_errors;
+    out->send_errors = s_send_errors;
+    taskEXIT_CRITICAL();
+    return ERR_OK;
+}
+
+uint32_t app_log_stack_free_words(void)
+{
+    return s_log_task ? (uint32_t)uxTaskGetStackHighWaterMark(s_log_task) : 0u;
 }

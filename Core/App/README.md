@@ -3,6 +3,8 @@
 本目录下的应用模块采用统一模式：
 
 > **组合根（`freertos.c`）只负责初始化；每个模块在自己的 `xxx_init()` 里创建自己的任务和队列；通信层只解析命令并转发，不执行耗时操作。**
+>
+> **A 批（2026-12-16）补充**：`motor` 任务还独占急停/解除紧急队列、普通命令队列（速度/舵机/调参/存储）、50 Hz 文本日志之外的 USART3 遥测与 IWDG 喂狗；`comm` 的 `stat` 从 `motor_control_get_health()`/`app_log_get_stats()` 等读快照。紧急队列优先于普通队列，解除会先清空积压普通命令。协议与验收见顶层 README 和 `tools/host/README.md`。
 
 以后新增"控制台"（例如 `motor:`、`servo:`）都按这个模式来，不需要再改 `freertos.c`。
 
@@ -18,7 +20,7 @@
 | `log`（`log_task`） | `app_log_init()` | 1 | 768 words | 日志格式化并交给串口异步发送队列 |
 | `uarttx`（`uart_tx_task`） | `uart_stm32_init()` | 3 | 256 words | 每个 UART 实例一个：从发送消息队列取整帧、串行发出（多任务安全） |
 | `defaultTask`（`StartDefaultTask`） | CubeMX 生成 | Normal | 256 words | CubeMX 默认任务，只做 `osDelay(1)` 空转；**不放业务逻辑** |
-| `app_log` 消息队列 | `app_log_init()` | - | - | 深度 8，元素 `log_item_t` |
+| `app_log` 消息队列 | `app_log_init()` | - | - | 深度 16（A 批由 8 扩容），元素 `log_item_t` |
 | 串口发送消息队列 | `uart_stm32_init()` | - | - | 640 B，按整帧保存 |
 | 串口接收环形缓冲 | `uart_stm32_init()` | - | - | 256 B/实例，中断写入、`comm` 任务读取 |
 

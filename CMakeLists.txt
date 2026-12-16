@@ -51,6 +51,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     Core/App/log/app_log.c
     Core/App/log/comm.c
+    Core/App/log/host_protocol.c
     Core/App/motor_control/motor_control.c
     Core/App/uart_icm42688/uart_icm42688.c
     Core/BSP/platform_gpio.c
@@ -68,6 +69,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/BSP/encoder/encoders.c
     Core/BSP/pid/pid.c
     Core/BSP/storage/storage.c
+    Core/BSP/watchdog/watchdog.c
 
     Core/BSP/motor/motor_base.c
     Core/BSP/motor/motor_servo.c
@@ -90,6 +92,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     Core/BSP/encoder
     Core/BSP/pid
     Core/BSP/storage
+    Core/BSP/watchdog
     Core/BSP/motor
 )
 
@@ -112,5 +115,4 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
 
     # Add user defined libraries
 )
-
 

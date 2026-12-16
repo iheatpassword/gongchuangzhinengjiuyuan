@@ -90,6 +90,8 @@ int icm42688_last_ack(uint8_t *cmd, uint8_t *status);
 /* 统计：收到并解析成功的帧数 / 校验或帧格式错误数。 */
 uint32_t icm42688_frame_count(void);
 uint32_t icm42688_error_count(void);
+/* 解析任务剩余栈（word）；供 stat 诊断。 */
+uint32_t icm42688_stack_free_words(void);
 void icm42688_clear_counters(void);
 
 #endif /* ICM42688_H */
