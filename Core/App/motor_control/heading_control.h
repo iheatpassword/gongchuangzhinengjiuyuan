@@ -25,7 +25,7 @@
 
 /* 2026-12-17 地面整定结果（100 mm/s，1.5m×2.5m 中心区；见 reports/转向航向保持落地验收记录.md） */
 #define HEADING_KP_DEFAULT_RAD_S_PER_DEG    0.060f
-#define HEADING_KI_DEFAULT_RAD_S_PER_DEG_S  0.007f
+#define HEADING_KI_DEFAULT_RAD_S_PER_DEG_S  0.008f
 #define HEADING_I_LIMIT_DEFAULT_RAD_S       0.25f
 #define HEADING_W_MAX_DEFAULT_RAD_S         0.80f
 #define HEADING_V_INNER_MIN_DEFAULT_MPS     0.020f

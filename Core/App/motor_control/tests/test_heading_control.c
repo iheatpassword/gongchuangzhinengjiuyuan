@@ -35,7 +35,7 @@ static void test_defaults_and_limits(void)
 
     heading_config_defaults(&c);
     CHECK_NEAR(c.kp_rad_s_per_deg, 0.060f, 1e-7f);
-    CHECK_NEAR(c.ki_rad_s_per_deg_s, 0.007f, 1e-7f);
+    CHECK_NEAR(c.ki_rad_s_per_deg_s, 0.008f, 1e-7f);
     CHECK_NEAR(c.i_limit_rad_s, 0.25f, 1e-7f);
     CHECK_NEAR(c.w_max_rad_s, 0.80f, 1e-7f);
     CHECK_NEAR(c.v_inner_min_mps, 0.020f, 1e-7f);
