@@ -1,0 +1,8 @@
+rows=99 uptime_span=4870ms trigger_reason=0x0001 front_risk=True
+trigger: uptime=1014000ms last_brake=1014000ms rpm=(121.74,122.47) front=282mm nearest=282mm@250cdeg frame_age=2ms
+stop: first both|rpm|<5.0 at 1014200ms; latched_observation_to_stop=200ms brake_timestamp_to_stop=200ms (sample period hint 50.0ms)
+encoder travel: mean=34.147mm L/R=33.791/34.502mm window=1013950..1014200ms
+N10 front: at_latch=282mm min_seen=251mm closing=31mm after_stop_min/max/span=251/252/1mm
+auto_recovered=False stayed_latched=True nonzero_duty_after=False effective_nonzero_cmd_after_samples=0 max|rpm|_after_stop=0.10920125991106033
+checks={'front_risk_reason': True, 'stopped_below_5rpm': True, 'stayed_latched_monotonic': True, 'never_auto_recovered': True, 'no_nonzero_duty_after_trigger': True, 'quiet_after_stop': True, 'n10_front_stays_positive': True} ok_core=True
+n10_clearance_observation_stable_hint=True ground_measurement_ready_hint=True (stationary obstacle needed for clearance; not a ruler measurement)
