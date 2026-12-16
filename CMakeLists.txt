@@ -75,14 +75,12 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/BSP/motor/motor_board_init.c
 
     Core/BSP/key/keys.c
-    Core/App/diag/diag.c
 )
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined include paths
     Core/App
-    Core/App/diag
     Core/App/motor_control
     Core/App/uart_icm42688
     Core/BSP
@@ -114,4 +112,5 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
 
     # Add user defined libraries
 )
+
 

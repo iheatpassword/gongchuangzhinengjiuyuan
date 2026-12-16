@@ -1,6 +1,5 @@
 #include "motor_control.h"
 
-#include "diag.h"
 #include "encoders.h"
 #include "log/app_log.h"
 #include "motor_servo.h"
@@ -444,13 +443,6 @@ static void motor_control_task(void *argument)
     (void)argument;
 
     for (;;) {
-        /* 硬件自检（diag）期间跳过正常闭环，让开环命令独占电机。 */
-        if (diag_motor_active()) {
-            diag_motor_tick();
-            vTaskDelayUntil(&last, pdMS_TO_TICKS(CTRL_PERIOD_MS));
-            continue;
-        }
-
         vel_cmd_t latest;
 
         /* 指令用“覆盖写”队列，永远只保留最新一帧。 */
@@ -544,16 +536,6 @@ int motor_control_handle_velocity(const uint8_t *payload, uint32_t len)
     return xQueueOverwrite(cmd_queue, &latest) == pdPASS ? ERR_OK : ERR_TIMEOUT;
 }
 
-int motor_control_servo_set(uint16_t deg)
-{
-    int rc = motor_set_position(&servo.base, (uint16_t)deg);
-    if (rc == ERR_OK) {
-        const uint32_t value = (uint32_t)deg;
-        (void)app_log_u32("servo", &value, 1u);
-    }
-    return rc;
-}
-
 int motor_control_handle_servo(const uint8_t *payload, uint32_t len)
 {
     if (!payload || len < 2u)
@@ -565,7 +547,12 @@ int motor_control_handle_servo(const uint8_t *payload, uint32_t len)
     if (deg > (int16_t)SERVO_MAX_DEG)
         deg = (int16_t)SERVO_MAX_DEG;
 
-    return motor_control_servo_set((uint16_t)deg);
+    int rc = motor_set_position(&servo.base, (uint16_t)deg);
+    if (rc == ERR_OK) {
+        const uint32_t value = (uint32_t)deg;
+        (void)app_log_u32("servo", &value, 1u);
+    }
+    return rc;
 }
 
 int motor_control_handle_text(motor_text_cmd_t cmd_id, const char *args, size_t len)

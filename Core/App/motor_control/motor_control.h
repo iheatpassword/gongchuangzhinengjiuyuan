@@ -45,9 +45,6 @@ int motor_control_handle_velocity(const uint8_t *payload, uint32_t len);
 /* 通信层调用：0x02 舵机角度指令（int16 度，0~180）。 */
 int motor_control_handle_servo(const uint8_t *payload, uint32_t len);
 
-/* 直接设置舵机角度（0~180°），供自检/其他模块复用。 */
-int motor_control_servo_set(uint16_t deg);
-
 /* 通信层调用：文本调参命令。args 指向 ':' 之后的内容，不带换行。 */
 int motor_control_handle_text(motor_text_cmd_t cmd, const char *args, size_t len);
 

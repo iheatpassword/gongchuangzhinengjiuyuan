@@ -1,6 +1,5 @@
 #include "comm.h"
 
-#include "diag.h"
 #include "uart_icm42688.h"
 #include "motor_control.h"
 #include "log/app_log.h"
@@ -67,7 +66,6 @@ static const command_entry_t commands[] = {
     {"ff", comm_handle_ff},
     {"store", comm_handle_store},
     {"dump", comm_handle_dump},
-    {"test", diag_handle_test},
 };
 
 /* ------------------------------------------------------------------ */
