@@ -1,0 +1,74 @@
+{
+  "100": {
+    "ok": true,
+    "metrics": {
+      "valid": true,
+      "error": "",
+      "v_mm_s": 100,
+      "target_rpm": 40.635,
+      "samples": 30,
+      "steady_samples": 9,
+      "mean_rpm_left": 40.4178,
+      "mean_rpm_right": 40.2539,
+      "steady_error_pct_left": -0.535,
+      "steady_error_pct_right": -0.939,
+      "max_abs_error_pct": 0.939,
+      "ripple_pct": 2.546,
+      "overshoot_pct": 4.147,
+      "yaw_change_deg": 0.46,
+      "score": 3.0868
+    },
+    "return_ok": true,
+    "position_mm": 2.5000000000000875,
+    "step_error": "",
+    "return_error": ""
+  },
+  "200": {
+    "ok": true,
+    "metrics": {
+      "valid": true,
+      "error": "",
+      "v_mm_s": 200,
+      "target_rpm": 81.271,
+      "samples": 26,
+      "steady_samples": 9,
+      "mean_rpm_left": 81.5681,
+      "mean_rpm_right": 80.893,
+      "steady_error_pct_left": 0.366,
+      "steady_error_pct_right": -0.465,
+      "max_abs_error_pct": 0.465,
+      "ripple_pct": 1.039,
+      "overshoot_pct": 1.395,
+      "yaw_change_deg": -0.7,
+      "score": 1.3332
+    },
+    "return_ok": true,
+    "position_mm": 1.0500000000001,
+    "step_error": "",
+    "return_error": ""
+  },
+  "300": {
+    "ok": true,
+    "metrics": {
+      "valid": true,
+      "error": "",
+      "v_mm_s": 300,
+      "target_rpm": 121.906,
+      "samples": 16,
+      "steady_samples": 9,
+      "mean_rpm_left": 119.85,
+      "mean_rpm_right": 121.0863,
+      "steady_error_pct_left": -1.686,
+      "steady_error_pct_right": -0.672,
+      "max_abs_error_pct": 1.686,
+      "ripple_pct": 0.964,
+      "overshoot_pct": 0.684,
+      "yaw_change_deg": 1.31,
+      "score": 2.4365
+    },
+    "return_ok": true,
+    "position_mm": -31.15000000000002,
+    "step_error": "",
+    "return_error": ""
+  }
+}

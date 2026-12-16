@@ -1,4 +1,4 @@
-# 履带车上位机工具与协议（A/B1，遥测 v2）
+# 履带车上位机工具与协议（A/B1 + N10 安全层，遥测 v3）
 
 本目录是 PC 侧测试工具，不参与 STM32 构建。核心 `gc_host/protocol.py` 不依赖第三方库；只有真正打开串口时才需要 `pyserial`。
 
@@ -89,13 +89,13 @@ python -m gc_host clear --port COM7
 
 ## 4. 上行遥测 0x81（板 → PC）
 
-**B1起固件默认发 v2：`DEV=01, CMD=0x81, LEN=64, payload v2`**。每帧线上70 B（含6 B开销）；20 Hz约1400 B/s，50 Hz约3500 B/s。解码器仍兼容旧 v1 LEN=56/62B，用于重放已有CSV/bin。UART3发送从motor异步入队；`telemetry_drops`（饱和u16）和`stat ctrl_stats/uart3`可查失败。Python测试共26项。
+**N10 安全层起固件默认发 v3：`DEV=01, CMD=0x81, LEN=88, payload v3`**。每帧线上94 B（含6 B开销）；20 Hz约1880 B/s。解码器仍兼容旧 v2 LEN=64/线上70 B 与 v1 LEN=56/线上62 B，用于重放已有CSV/bin。`UART_PROTO_MAX_PAYLOAD` 已从64提到96以容纳 v3。UART3发送从motor异步入队；`telemetry_drops`（饱和u16）和`stat ctrl_stats/uart3`可查失败。Python测试共38项。
 
-v2 长度固定64（v1=56不识别扩展字段）。version错误或长度不符报 `ProtocolError`。字段偏移：
+v3 长度固定88（v2=64、v1=56；旧版本不识别扩展字段）。version错误或长度不符报 `ProtocolError`。字段偏移：
 
 | Off | Size | 类型 | 字段 | 说明 |
 |---:|---:|---|---|---|
-| 0 | 1 | u8 | `version` | 固件发送=2；解码器也接受1 |
+| 0 | 1 | u8 | `version` | 固件发送=3；解码器也接受1/2（缺省的新字段为0） |
 | 1 | 2 | u16 | `flags` | 位见下表 |
 | 3 | 1 | u8 | `mode` | 0=直接速度，1=航向保持，2=航向IMU故障（锁住速度直到0x07/0x06重试） |
 | 4 | 4 | u32 | `sequence` | 每次发送尝试 +1；丢帧会体现为跳号 |
@@ -121,6 +121,19 @@ v2 长度固定64（v1=56不识别扩展字段）。version错误或长度不符
 | 58 | 2 | i16 | `yaw_error_cdeg` | v2新增：wrap到(-180,180]的CCW航向误差×100；直接/故障0 |
 | 60 | 2 | i16 | `yaw_cmd_mrad_s` | v2新增：航向外环输出mrad/s（保持模式）；否则0 |
 | 62 | 2 | u16 | `reserved` | v2新增：0 |
+| 64 | 1 | u8 | `safety_state` | v3新增：0=INIT(未取得完整覆盖，禁止运动) 1=READY 2=RISK_LATCHED 3=FAULT_LATCHED |
+| 65 | 1 | u8 | `safety_coverage_pct` | 新鲜扇区百分比 0..100（72 个 5° 扇区） |
+| 66 | 1 | u8 | `safety_fresh_sectors` | 年龄≤300ms 的扇区数 0..72 |
+| 67 | 1 | u8 | `safety_flags` | v3：bit0=安全层锁存中；其余保留0 |
+| 68 | 2 | u16 | `safety_reason` | bit0=前方风险 bit1=后方风险 bit2=旋转风险 bit3=NO_DATA bit4=COVERAGE bit5=QUALITY |
+| 70 | 2 | u16 | `safety_nearest_mm` | 全向最近有效距离；无数据 0xFFFF |
+| 72 | 2 | i16 | `safety_nearest_angle_cdeg` | 最近扇区中心角（车体坐标，+CCW/左，度×100） |
+| 74 | 2 | u16 | `safety_front_mm` | 车头 ±45° 内最小距离；无数据 0xFFFF |
+| 76 | 2 | u16 | `safety_frame_age_ms` | 最新合法N10帧年龄；从未收到 0xFFFF |
+| 78 | 2 | u16 | `safety_latch_count` | 上电以来安全层锁存次数 |
+| 80 | 2 | u16 | `safety_max_latency_ms` | READY且运动时观测到的最坏最新帧年龄 |
+| 82 | 4 | u32 | `safety_last_brake_ms` | 最近一次安全层强制制动时的固件 uptime_ms；无=0xFFFFFFFF |
+| 86 | 2 | u16 | `safety_last_brake_age_ms` | 距最近安全制动的毫秒数；无=0xFFFF |
 
 Flags（u16）：
 
@@ -154,7 +167,7 @@ cd tools/host
 python -m unittest discover -s tests -v
 ```
 
-当前 **26 项**：旧文档示例帧仍逐字节一致、CRC、新帧、全字段遥测黄金向量、range 校验、粘包/拆包/坏 CRC/坏长度重同步、CLI 正常结束零速与中断发急停、主机循环停顿>max-loop-gap时锁存急停不续跑、WCH成批缓存的频率握手/标记未确认超时、`gc_host.analyze` 的已知阶跃指标/缺失帧检测/未收敛不掩盖/航向误差汇总/编码器运动学积分/WCH延迟交付按固件cmd与uptime切分，以及B1 `0x06/0x07` 黄金帧与v2遥测/旧v1兼容解码。串口实收需 pyserial + 实际 USART3 适配器；离线测试不需要硬件。
+当前 **38 项**：旧文档示例帧仍逐字节一致、CRC、新帧、全字段遥测黄金向量、range 校验、粘包/拆包/坏 CRC/坏长度重同步、CLI 正常结束零速与中断发急停、主机循环停顿>max-loop-gap时锁存急停不续跑、WCH成批缓存的频率握手/标记未确认超时、`gc_host.analyze` 的已知阶跃指标/缺失帧检测/未收敛不掩盖/航向误差汇总/编码器运动学积分/WCH延迟交付按固件cmd与uptime切分，B1 `0x06/0x07` 黄金帧与v2遥测/旧v1兼容解码；N10 安全层新增 v3 遥测往返/长度/旧版兼容、v3帧分片解析、安全未 READY 时 step/drive 拒动，以及 `gc_host.autotune` 的参数边界、停止包络/场地预算、评分指标、SimRobot 全流程（≥10轮、改善留出验证、回滚、保存失败回滚、锁存判无效）。串口实收需 pyserial + 实际 USART3 适配器；离线测试不需要硬件。
 
 `gc_host.analyze` **以固件遥测 `cmd_v_mm_s/cmd_w_mrad_s` 非零的样本作为实际驱动窗口，时间用固件 `uptime_ms`**，不依赖host侧`phase/host_time_s`（WCH可能主机卡顿几秒后批量交付旧时段遥测，host时间会把驱动中段误标为post）。除轮速指标外还输出 `kinematics`：编码器积分左右轮距离、差值、驱动窗口距离、yaw总变化与驱动窗口变化（打滑不可由编码器观测）。出现 mode=1时还会附加 `heading`：模式计数、目标、全段/稳态 yaw 误差均值与标准差、最大绝对误差、外环角速度输出均值/范围、饱和样本数。它只分析已记录 CSV，不在线闭环控制。零速保持实验（无任何非零命令）因无速度阶跃会报 `no nonzero effective cmd in telemetry`，请不要把该报错当控制故障。
 
@@ -197,3 +210,44 @@ python -m unittest discover -s tests -v
 - **WCH COM18 实收v2**：固件发 `0x81 LEN64`，线上70B/帧。全量抓取/解析显示version=2、LEN64、CRC0、每帧70B。20Hz静置10s实测 **200帧**，seq逐个+1、无缺口，CRC/长度错误0，只有开流时`discarded≈67`（从半帧/旧缓存起读的中段丢弃）；再一轮10s收到202帧、10s跨度、无缺口。遥测flags=0x0C（IMU_VALID+WATCHDOG），ages约10ms，drops0/overruns0。
 - **WCH 下行实测**：COM18发`0x05 0x0A`→遥测实际变10Hz（间隔100ms）；发`0x05 0x14`→恢复20Hz（50ms间隔）；发`0x06/0x07`→mode/flags/误差字段随动（见§4.1及`reports/WCH链路与B1实机验证记录.md`）。A批带速急停也经WCH实际触发验证。
 - **速率/稳定性边界**： WCH在20Hz静置和手转记录（13s）可做到CRC0、seq无缺口；但**50Hz一次手转捕获**出现545个有效样（预期约750）、10次CRC错、少量乱序/重复，另一次50Hz轮动捕获尾部约1s无遥测（同时yaw大幅变化，可能有人为搬动/接线扰动，根因未定位）。因此当前建议WCH用**20Hz遥测/20Hz命令**，不要把50Hz作为已验证稳定工作点；更高吞吐/闭环比赛前优先恢复有线HORCO或排查WCH短线/屏蔽/驱动。`_wait_live_telemetry`已改为频率握手以适应WCH成批缓存。
+
+## 7. N10 安全层与限定场地自动调参工具（2026-12-17）
+
+以下命令在上位机目录 `tools/host` 下运行；先设置 `PYTHONPATH` 包含 `.deps` 和 `tools/host`，
+`PYTHONIOENCODING=utf-8`。遥测使用 v3，WCH 仍建议 20 Hz。
+
+```powershell
+# 架空/地面安全证据脚本（每条遥测都写 CSV）
+python -m gc_host.safety_bench drive   --port COM18 --out reports\bench_drive_100.csv --v 100 --seconds 1.0
+python -m gc_host.safety_bench wait-risk --port COM18 --out reports\bench_risk_100.csv --v 100 --timeout 120 --hold-after 3
+python -m gc_host.safety_bench recover --port COM18 --out reports\bench_recover.csv --expect-latched --pulse-v 100 --pulse-seconds 0.5
+python -m gc_host.safety_bench nodata  --port COM18 --console COM30 --console-log reports\bench_nodata_console.txt --out reports\bench_nodata.csv
+
+# 只看不动的安全诊断（USART1 文本台 COM30）
+python -m gc_host console --port COM30 --cmd safe --wait 0.8        # safe_stats / safe_detail / safe_orient
+python -m gc_host console --port COM30 --cmd safe:scan --wait 0.6  # 12个30°格最小距离；用于安装角标定
+python -m gc_host console --port COM30 --cmd n10:raw --wait 0.5   # 最近一帧16点原始距离/强度（分析0/0xFFFF/弱回波）
+python tools/host/n10_capture.py --port COM30 --seconds 12 --out reports\n10_raw.txt
+
+# 限定场地自动调参：先离线仿真（不接硬件、不动轮子）
+python -m gc_host.autotune --simulate --outdir reports\autotune_sim
+
+# 真实地面：必须人工确认 1.5m×2.5m 矩形净空、车在中心朝长边、物理防护/断电就绪后才加 --confirm-field-clear
+python -m gc_host.autotune --confirm-field-clear --nominal-speed 150 --hold 1.0 `
+    --baseline-trials 2 --search-rounds 12 --validation-trials 2 --outdir reports\autotune_ground1
+# 可选 --reboot-cmd "<重上电/reset命令>"：SAVE 后自动重启并 dump 校验；不加时仍做 store:1→store:0→dump 往返校验
+```
+
+- `safety_bench.py`：`drive`要求全程 READY且确实转动；`wait-risk` 发送非零指令直到安全层锁存，
+  之后仍继续发非零确认不会自动恢复；`recover` 发0x04后不自动恢复旧速度，可选再发全新速度脉冲；
+  `nodata` 通过USART1发 `n10:stop` 使雷达减速/失覆盖，实测先触发 FAULT_LATCHED(COVERAGE)，
+  `n10:start` 恢复点云后仍锁存，0x04 才解除且不自动恢复。
+- `autotune.py`：只有 `safety_state==READY` 且未急停才允许发运动；所有试验 `w=0`、限速150 mm/s、
+  行程/急停包络/车体半长/150mm边界保留必须放进1.5m×2.5m虚拟矩形；拒绝超出预算或里程回中残差>250mm 的试验；
+  只调 `kp/ki/ff/deadband`（双轮一致，窄边界：kp1.5..6、ki6..30、ff2..4、db10..60），不能改安全阈值；
+  `Tuner` 两轮基线 → 12轮坐标搜索 → 两轮独立验证 → 通过后 `store:1` 保存并 `store:0` 回读校验，
+  否则回滚基线并验证。每轮遥测写 `trial_XX.csv`，总报告 `autotune_report.json`。
+- `tools/host/build_firmware.ps1`：本机沙箱下 `ninja` 曾卡住不启动编译器，该脚本用 `ninja -n -v` 取待执行命令逐条
+  经 `cmd /c` 编译链接，并可用 `-Flash` 选 HORCO 探针烧录。正常终端仍可 `cmake --build --preset Debug`。
+- 纯 C 单测（N10 协议 + 安全核心）用 MSVC：`powershell -NoProfile -ExecutionPolicy Bypass -File tools\host\run_c_tests.ps1`
+  → 协议 161 项、安全核心 132 项；Python 38 项。

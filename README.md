@@ -2,6 +2,8 @@
 
 STM32H723VGT6 + FreeRTOS 履带小车固件。CubeMX 生成底层工程，手写应用层（`Core/App`）与设备层（`Core/BSP`），CMake + Ninja + arm-none-eabi-gcc 构建。
 
+> **2026-12-17 接手进展**：N10 碰撞安全层、遥测 v3、架空安全实测、1.5×2.5 m 地面自动调参（16 轮）与地面 100/200/300 mm/s 验证已完成并提交；详见 [方案与阶段进展.md](方案与阶段进展.md) 与 `reports/N10防撞安全层与场地自动调参验收记录.md`。下面的旧章节保留历史记录；当前有效参数与引脚以新文档为准。
+
 > 仓库：<https://github.com/iheatpassword/gongchuangzhinengjiuyuan>（`main`）
 > 生成工具：STM32CubeMX 6.15（工程文件 `H7a.ioc`，工程名 `H7a`）
 
