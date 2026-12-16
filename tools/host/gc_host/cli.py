@@ -172,31 +172,51 @@ def _drain(port, parser: FrameParser, latest: Telemetry | None) -> Telemetry | N
 
 
 def _wait_live_telemetry(port, parser: FrameParser, timeout: float, expected_hz: int) -> Telemetry | None:
-    """Wait for telemetry arriving now, not a stale burst queued by HORCO/Windows.
+    """Return a current telemetry frame, never a stale USB-driver backlog.
 
-    Buffered frames can arrive back-to-back after open/reset with host delta near
-    zero while uptime_ms advances. Require two successive frames whose observed
-    host spacing is comparable to their uptime spacing, and the new rate.
+    WCH/HORCO/Windows may deliver hundreds of ms of queued frames in one burst
+    when the port opens or the rate changes, so host-arrival spacing is not a
+    reliable freshness clock. Instead use the firmware's telemetry-rate setting
+    as a handshake: request a distinct marker rate, wait until a frame actually
+    carries that marker (proving the new command executed), drop leftover
+    marker frames, then request expected_hz and accept its first frames.
     """
+    if expected_hz <= 0:
+        return None
+    marker_hz = 5 if expected_hz != 5 else 10
+
+    # Phase 1: confirm the firmware executed a marker rate different from the
+    # rate we are about to trust. Old pre-marker frames cannot carry marker_hz
+    # unless the previous session happened to leave that same rate configured;
+    # callers/CLI normally use 20/50 and leave 5/10 as unusual markers.
+    port.write(set_telemetry_hz_frame(marker_hz))
     deadline = time.monotonic() + timeout
-    prev: Telemetry | None = None
-    prev_at = 0.0
+    saw_marker = False
     while time.monotonic() < deadline:
-        now = time.monotonic()
-        live: Telemetry | None = None
         for frame in _read_available(port, parser):
             status = _telemetry_from_frame(frame)
-            if status is None:
-                continue
-            if status.telemetry_hz == expected_hz and prev is not None:
-                up_ms = status.uptime_ms - prev.uptime_ms
-                host_ms = (now - prev_at) * 1000.0
-                if 0 < up_ms <= 1000 and host_ms >= up_ms * 0.4 and host_ms <= max(up_ms * 5.0, 500.0):
-                    live = status
-            prev = status
-            prev_at = now
-        if live is not None:
-            return live
+            if status is not None and status.telemetry_hz == marker_hz:
+                saw_marker = True
+        if saw_marker:
+            break
+        time.sleep(0.002)
+    if not saw_marker:
+        return None
+
+    # Phase 2: drop any residual marker burst then request the rate we use.
+    reset_in = getattr(port, "reset_input_buffer", None)
+    if callable(reset_in):
+        reset_in()
+    port.write(set_telemetry_hz_frame(expected_hz))
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        latest: Telemetry | None = None
+        for frame in _read_available(port, parser):
+            status = _telemetry_from_frame(frame)
+            if status is not None and status.telemetry_hz == expected_hz:
+                latest = status
+        if latest is not None:
+            return latest
         time.sleep(0.002)
     return None
 

@@ -127,7 +127,7 @@ A 批新增的 `motor_control_get_health()`/遥测中 `meas_w` 是编码器换�
 - 新命令 `0x06 int16 delta_ccw_cdeg`（±18000，+左/CCW）、`0x07 release`。0x06 以当时原始 yaw 为基准，`turned_ccw=-wrap(yaw_now-yaw_ref)`，`error=wrap(target-turned)`；只在有新鲜0x01且v≠0时运行 `w=clamp(Kp*error+I,±0.80rad/s)`，忽略0x01的w；v=0/断流不补转。
 - 初始增益 `Kp=0.020 (rad/s)/°，Ki=0.005 (rad/s)/(°·s)`，积分限±0.25rad/s。**未做手转/落地动态验证，不能视为已调好，更不能直接上地高速使用。** IMU无效/年龄>250ms时mode=2/YAW_FAULT、清速度/积分、拒绝0x01并正常减速；0x07或恢复后重发0x06解除。急停回直接模式，清旧速度。
 - 遥测 v2 LEN64：增加 yaw_target_cdeg / yaw_error_cdeg / yaw_cmd_mrad_s / reserved；mode0直接/1保持/2故障，flags bit7/8。旧v1解码仍保留在Python工具用于重放。
-- 要验证：保持架空且不发0x01（w=0不驱动轮），发0x06 delta0，手转车体左转看 `yaw_w`/误差符号是否为正；再确认比例、噪声和低速直行闭环增益。完成前不宣称航向闭环已验收。
+- 后续WCH COM18实机结果（顶层README §7.5）：20Hz实收v2、0x06/0x07开关、v=0不驱动轮、手转左90°时yaw下降90.26°且误差-9026cdeg、IMU失效约75ms进FAULT均已验证；**非零v闭环响应/增益未测试，不宣称航向闭环已验收**。
 
 ## 9. 后续 B 批方向（底盘调稳后）
 

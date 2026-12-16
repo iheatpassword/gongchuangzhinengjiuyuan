@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from gc_host.cli import _cmd_drive, _wait_live_telemetry, build_parser
 from gc_host.protocol import (
+    CMD_TELEMETRY_CFG,
     FrameParser,
     Telemetry,
     TelemetryFlags,
@@ -107,34 +108,63 @@ class CliTests(unittest.TestCase):
                 telemetry_drops=0,
             )
 
-        # Simulated host clock: stale frames arrive together; live frames arrive
-        # 20 ms apart with uptime advancing 20 ms each.
-        clock = [0.0]
-        batches = [
-            (0.0, telemetry_frame(status(1, 10_000, 50)) + telemetry_frame(status(2, 10_050, 50))),
-            (0.02, telemetry_frame(status(500, 30_000, 50))),
-            (0.04, telemetry_frame(status(501, 30_020, 50))),
-        ]
-
-        class ScriptedSerial:
+        class HandshakeSerial:
+            """Simulates a WCH burst backlog and firmware 0x05 rate changes."""
             in_waiting = 0
 
+            def __init__(self) -> None:
+                self.rate = 20
+                self.queue = bytearray(
+                    telemetry_frame(status(1, 10_000, 20)) + telemetry_frame(status(2, 10_050, 20))
+                )
+                self.writes: list[int] = []
+                self.resets = 0
+
+            def write(self, data: bytes) -> int:
+                for frame in FrameParser().feed(data):
+                    if frame.cmd == CMD_TELEMETRY_CFG:
+                        self.rate = frame.payload[0]
+                        self.writes.append(self.rate)
+                        if self.rate == 5:  # marker acknowledged by new-rate frames
+                            self.queue.extend(telemetry_frame(status(100, 20_000, 5)))
+                        elif self.rate == 50:  # expected stream arrives as a burst
+                            self.queue.extend(telemetry_frame(status(501, 30_000, 50)))
+                            self.queue.extend(telemetry_frame(status(502, 30_020, 50)))
+                return len(data)
+
             def read(self, size: int = 0) -> bytes:
-                out = bytearray()
-                while batches and clock[0] + 1e-9 >= batches[0][0]:
-                    out.extend(batches.pop(0)[1])
-                return bytes(out)
+                out = bytes(self.queue)
+                self.queue.clear()
+                return out
 
-        def fake_sleep(dt: float) -> None:
-            clock[0] += dt
+            def reset_input_buffer(self) -> None:
+                self.queue.clear()
+                self.resets += 1
 
-        with patch("gc_host.cli.time.monotonic", side_effect=lambda: clock[0]), \
-             patch("gc_host.cli.time.sleep", side_effect=fake_sleep):
-            got = _wait_live_telemetry(ScriptedSerial(), FrameParser(), 0.2, 50)
+        port = HandshakeSerial()
+        with patch("gc_host.cli.time.sleep", lambda _dt: None):
+            got = _wait_live_telemetry(port, FrameParser(), 0.2, 50)
         self.assertIsNotNone(got)
         assert got is not None
-        self.assertEqual(got.sequence, 501)
-        self.assertEqual(got.uptime_ms, 30_020)
+        # stale hz=20 backlog was ignored, marker hz=5 was observed before the
+        # reset, and only then was the expected hz=50 stream requested/accepted.
+        self.assertEqual(port.writes, [5, 50])
+        self.assertEqual(port.resets, 1)
+        self.assertEqual(got.sequence, 502)
+        self.assertEqual(got.telemetry_hz, 50)
+
+    def test_live_telemetry_gate_times_out_when_marker_never_acknowledged(self) -> None:
+        class SilentSerial:
+            in_waiting = 0
+
+            def write(self, data: bytes) -> int:
+                return len(data)
+
+            def read(self, size: int = 0) -> bytes:
+                return b""
+
+        got = _wait_live_telemetry(SilentSerial(), FrameParser(), 0.01, 50)
+        self.assertIsNone(got)
 
 
 if __name__ == "__main__":

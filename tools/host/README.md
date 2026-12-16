@@ -36,12 +36,12 @@ python -m gc_host clear --port COM7
 ```
 
 - 在 `tools/host` 下运行也可用 `$env:PYTHONPATH=(Get-Location).Path` 后再 `python -m gc_host ...`。
-- **HORCO/Windows 可能重放旧缓存**：实测打开串口/`reset_input_buffer` 后仍有一批早先20Hz帧涌出，host时间挤在一起、uptime却相差几十秒。`_open_serial` 会清输入；`step`/`clear` 使用 `_wait_live_telemetry()`：要求连续帧的host间隔与uptime间隔相当、并匹配新设置的遥测频率，才认作当前状态，不会用旧缓存里的 `latched=0` 放行动作。`drive` 仍保留原60ms宽松预读（看到锁存会拒绝，无遥测则警告），正式调参请用 `step`。
+- **HORCO/WCH/Windows 可能重放旧缓存**：打开串口或改波特率后，可能先涌出一批旧遥测；WCH下这些帧还会成批同时到达，host到达间隔不能当新鲜度时钟（实测同一host时刻收到20多帧）。`_open_serial` 清输入；`step`/`clear` 的 `_wait_live_telemetry()` 改为**频率握手**：先请求一个不同的标记频率（expected=5时用10，否则用5），收到固件实际发出该标记频率的帧才证明新命令已执行；随后清残留、请求目标频率并接受其帧。旧缓存不会让过期的 `latched=0` 放行动作。`drive` 仍是原60ms宽松预读（正式调参请用`step`）。
 - `drive` **正常结束**补发 5 帧零速（走正常斜坡，不锁存）；**Ctrl-C 或串口中途写失败**会立即补发 `0x03` 急停并保持锁存（退出码 130），要显式 `clear` 后才会再次接受运动。串口彻底断了时，仍有固件的 300 ms 链路超时和外部断电兜底。
 - `monitor` 默认连续运行、3 s 无有效遥测退出码 2；`--every N` 降屏显频率但 CSV 写所有帧。CSV 每一行对应一个遥测快照、含 flags 原始整数值。
-- `step` 必须先收到实时遥测且未锁存才允许运动（无遥测退出2、锁存退出3）；正常结束发零速；异常/Ctrl-C发急停。`--hz` 默认50，CSV列增加 `host_time_s,phase,command_v_mm_s,command_w_mrad_s`；phase 为 `pre/on/post`。用于架空/落地调参的可重复实验。
+- `step` 必须先收到实时遥测且未锁存才允许运动（无遥测退出2、锁存退出3）；正常结束发零速；异常/Ctrl-C发急停。`--hz` 默认50，**当前WCH链路建议用 `--hz 20 --rate 20`**（20Hz下10s实测连续无缺帧；50Hz一次手转/轮动压测中出现丢帧/CRC错/乱序，未确认是WCH驱动还是接线扰动，不要默认50Hz）。CSV列增加 `host_time_s,phase,command_v_mm_s,command_w_mrad_s`；phase 为 `pre/on/post`。
 - `clear` 同样等实时遥测确认解锁，避免把旧缓存当回执。`estop` 是一发式，不读回执；用 `monitor` 或 `clear` 的遥测确认；`clear` 超时退出1（仍锁存/仍在动/遥测没回）。
-- `--port`：`monitor/drive/step/estop/clear` 是接到 USART3 的适配器口（当前 **COM19**）；只有 `console` 用 USART1（当前 **COM30**）。本机已用有线探针完成真实 USART3 端到端，见 §6.1。
+- `--port`：`monitor/drive/step/estop/clear` 是接到 USART3 的适配器口；**当前实际用 WCH USB串口 COM18**（用户换线后HORCO COM19不在位）；`console` 用HORCO USART1 **COM30**。当前链路实测见 §6.2。pyserial可装在 `tools/host/.deps`（已忽略），运行时PYTHONPATH含它和`tools/host`。
 
 ## 2. 下行命令（PC → 板）
 
@@ -152,11 +152,11 @@ cd tools/host
 python -m unittest discover -s tests -v
 ```
 
-当前 **21 项**：旧文档示例帧仍逐字节一致、CRC、新帧、全字段遥测黄金向量、range 校验、粘包/拆包/坏 CRC/坏长度重同步、CLI 正常结束零速与中断发急停、旧缓存突发拒绝/实时遥测接受门槛、`gc_host.analyze` 的已知阶跃指标/缺失帧检测/未收敛不掩盖，以及B1 `0x06/0x07` 黄金帧与v2遥测/旧v1兼容解码。串口实收需 pyserial + 实际 USART3 适配器；离线测试不需要硬件。
+当前 **22 项**：旧文档示例帧仍逐字节一致、CRC、新帧、全字段遥测黄金向量、range 校验、粘包/拆包/坏 CRC/坏长度重同步、CLI 正常结束零速与中断发急停、WCH成批缓存的频率握手/标记未确认超时、`gc_host.analyze` 的已知阶跃指标/缺失帧检测/未收敛不掩盖，以及B1 `0x06/0x07` 黄金帧与v2遥测/旧v1兼容解码。串口实收需 pyserial + 实际 USART3 适配器；离线测试不需要硬件。
 
 新增二进制命令或遥测字段时：同步改 `Core/App/log/host_protocol.h`（C 真源）、`gc_host/protocol.py` 的布局/常量、两组测试和本表；如果修改遥测长度/版本，升级 `HOST_TELEMETRY_VERSION`，不要悄悄复用 v1。
 
-## 6. 两只同型号 HORCO 探针：用 USB 序列号区分（不是 VID/PID）
+## 6. 串口适配器识别：HORCO 的 USB serial 与当前 WCH 通路
 
 两只探针的 `VID:PID` 都是 `0xFAED:0x4873`，Windows 会把它们都显示为 `Horco CMSIS-DAP v2`；某一次枚举成 COM13/COM19/COM30 只说明本次结果，不能用 VID/PID 或 COM 号当永久身份。**USB 复合设备实例名是每只探针的稳定序列号**，Windows 的 COM 号可能随插到不同 USB 口而变。
 
@@ -167,14 +167,14 @@ python -m unittest discover -s tests -v
 # 机器可读： .\tools\host\find_probes.ps1 -Json
 ```
 
-**2026-12-16 当前枚举结果**（重新插拔后请重新跑脚本）：
+**HORCO 历史枚举（2026-12-16）；当前只有第一行 COM30 仍在位**：
 
 | 角色（用户接线） | COM 号 | 探针 USB 序列号 | USB 物理位置 |
 |---|---|---|---|
 | UART1 调试台 | COM30 | `1b207a35` | Port_#0003.Hub_#0001 |
-| UART3 上位机（有线模式） | **COM19** | **`a60fe966`** | Port_#0003.Hub_#0003 |
+| UART3（曾用有线HORCO，后已掉线） | COM19（现已不在位） | `a60fe966` | Port_#0003.Hub_#0003 |
 
-- 给两只探针/线束贴“serial”标签。以后脚本找同名 serial 对应的 COM，不要硬编码 COM13/COM19/COM30；CLI 的 `--port` 仍填当前 COM 号。用户曾把它叫 COM14，但当前系统实际枚举是 **COM19**。
+- 给线束贴“serial”标签，不要硬编码 COM号。`find_probes.ps1`只识别HORCO的 `VID_FAED&PID_4873&MI_02`，**不会列出WCH**；当前HORCO只有COM30，WCH COM18需另查（见6.2）。
 - 本脚本只识别 USB CDC（`MI_02` 串口接口）。两个探针 USB 接口、同一探针的 DAP 和 UART 都由各自唯一 serial 区分。
 - OpenOCD 同型号多探针时用序列号选 DAP：在 `init` 之前加 `-c "adapter serial <serial>"`（例如 `-c "adapter serial 1b207a35"`）。不指定 serial 时 OpenOCD 只会任意选一个。
 - 两路 UART、SWD **不要共线**：一个探针的 UART RX 接目标 TX、UART TX 接目标 RX，并共地；若两个探针的 SWD 同时接到同一颗 MCU 的 SWDIO/SWCLK，同时调试可能互抢总线。建议定一只做为唯一 SWD 调试器，另一只只用 UART。若必须换调试器，先断开/关掉另一只的 SWD。
@@ -186,3 +186,10 @@ python -m unittest discover -s tests -v
 - **COM19 发 + COM30 并发**：COM19发0x05改频、0x03急停、0x04解除，COM19实收50Hz共160帧无缺口，COM30通过文本`stat`读到 `uart3.rx_bytes`增加、遥测seq推进；`estop:LATCHED/CLEARED`日志与遥测flags同步。6.2s内控制周期+620次、遥测seq+124次、tx_bytes+124×62B。COM30日志`dropped=0`、无新增协议错；**UART1/UART3两口同时双向工作已验证，无可见互扰**。
 - 架空带速：300mm/s时发0x03后17.5ms内首个遥测已经latched/cmd=0/duty=0，约138ms实测<5rpm；锁存期间注入的速度无效，clear不自动恢复。运行时IWDG复位后输出0，两轮实测约250ms内滑停（自由滑行，不是主动刹车）。细节见 `reports/有线探针验收与架空调参记录.md` 与顶层 README §7.3。
 - 新探针的 SWD 未作为本阶段必要验证；本阶段只把COM19用作UART3、COM30探针作为唯一OpenOCD调试器。不要同时用两只DAP调同一MCU。
+
+### 6.2 当前实际链路：WCH USB 串口 COM18 → 目标 USART3
+
+- 用户换线后，Windows当前枚举 **COM30**（HORCO，`1b207a35`，UART1文本台）和 **COM18**（WCH，`VID_1A86&PID_8012&MI_01`，接目标USART3）。原HORCO `a60fe966`不在位；`find_probes.ps1`应只列COM30，这是正常的。
+- **WCH COM18 实收v2**：固件发 `0x81 LEN64`，线上70B/帧。全量抓取/解析显示version=2、LEN64、CRC0、每帧70B。20Hz静置10s实测 **200帧**，seq逐个+1、无缺口，CRC/长度错误0，只有开流时`discarded≈67`（从半帧/旧缓存起读的中段丢弃）；再一轮10s收到202帧、10s跨度、无缺口。遥测flags=0x0C（IMU_VALID+WATCHDOG），ages约10ms，drops0/overruns0。
+- **WCH 下行实测**：COM18发`0x05 0x0A`→遥测实际变10Hz（间隔100ms）；发`0x05 0x14`→恢复20Hz（50ms间隔）；发`0x06/0x07`→mode/flags/误差字段随动（见§4.1及`reports/WCH链路与B1实机验证记录.md`）。A批带速急停也经WCH实际触发验证。
+- **速率/稳定性边界**： WCH在20Hz静置和手转记录（13s）可做到CRC0、seq无缺口；但**50Hz一次手转捕获**出现545个有效样（预期约750）、10次CRC错、少量乱序/重复，另一次50Hz轮动捕获尾部约1s无遥测（同时yaw大幅变化，可能有人为搬动/接线扰动，根因未定位）。因此当前建议WCH用**20Hz遥测/20Hz命令**，不要把50Hz作为已验证稳定工作点；更高吞吐/闭环比赛前优先恢复有线HORCO或排查WCH短线/屏蔽/驱动。`_wait_live_telemetry`已改为频率握手以适应WCH成批缓存。
