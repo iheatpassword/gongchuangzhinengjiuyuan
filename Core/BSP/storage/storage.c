@@ -15,7 +15,7 @@
 
 enum {
     READ_ID = 0x9F, READ_SR1 = 0x05, READ_SR2 = 0x35, WRITE_ENABLE = 0x06,
-    READ_DATA = 0x03, QUAD_READ = 0x6B, PAGE_PROGRAM = 0x02, SECTOR_ERASE = 0x20
+    READ_DATA = 0x03, PAGE_PROGRAM = 0x02, SECTOR_ERASE = 0x20
 };
 
 typedef struct {
@@ -33,7 +33,6 @@ _Static_assert(sizeof(record_t) == PAGE_SIZE && offsetof(record_t, crc) == 252,
 /* 一次操作独占总线和暂存页，避免小任务栈上分配两页缓冲。 */
 static atomic_flag busy = ATOMIC_FLAG_INIT;
 static bool initialized;
-static bool quad_read;
 static record_t pages[2];
 
 static int hal_result(HAL_StatusTypeDef status)
@@ -45,7 +44,11 @@ static int hal_result(HAL_StatusTypeDef status)
     return status == HAL_BUSY ? ERR_STATE : ERR_IO;
 }
 
-/* 所有指令及地址都走单线；仅 6Bh 的数据阶段使用四线。 */
+/*
+ * 所有指令/地址/数据都走单线（03h 读、02h 写）。
+ * PE2 原为 OCTOSPI1_IO2，现让给 USART10_RX（N10 雷达）；W25Q128 的 IO2/WP#
+ * 仍接在 PE2 网络上，不能再发 6Bh 四线读。PA6(HOLD#) 在 octospi.c 里固定为高。
+ */
 static int command(uint8_t opcode, uint32_t address, uint32_t size)
 {
     OSPI_RegularCmdTypeDef cmd = {0};
@@ -60,8 +63,8 @@ static int command(uint8_t opcode, uint32_t address, uint32_t size)
         cmd.Address = address;
     }
     if (size) {
-        cmd.DataMode = opcode == QUAD_READ ? HAL_OSPI_DATA_4_LINES : HAL_OSPI_DATA_1_LINE;
-        cmd.DummyCycles = opcode == QUAD_READ ? 8u : 0u;
+        cmd.DataMode = HAL_OSPI_DATA_1_LINE;
+        cmd.DummyCycles = 0u;
         cmd.NbData = size;
     }
     return hal_result(HAL_OSPI_Command(&hospi1, &cmd, IO_TIMEOUT_MS));
@@ -107,7 +110,7 @@ int storage_init(void)
         return ERR_STATE;
     initialized = false;
     int rc = ERR_STATE;
-    uint8_t id[3], sr2;
+    uint8_t id[3];
     if (hospi1.Instance == OCTOSPI1 && hospi1.State == HAL_OSPI_STATE_READY) {
         rc = wait_ready();
         if (rc == ERR_OK)
@@ -115,11 +118,7 @@ int storage_init(void)
         if (rc == ERR_OK && (id[0] != 0xEF || (id[1] != 0x40 && id[1] != 0x70) || id[2] != 0x18))
             rc = ERR_IO;
         if (rc == ERR_OK)
-            rc = read_bytes(READ_SR2, NO_ADDRESS, &sr2, 1);
-        if (rc == ERR_OK) {
-            quad_read = (sr2 & 2u) != 0;
             initialized = true;
-        }
     }
     atomic_flag_clear(&busy);
     return rc;
@@ -139,8 +138,7 @@ static uint32_t record_crc(const record_t *p)
 
 static int read_page(unsigned slot, record_t *p)
 {
-    return read_bytes(quad_read ? QUAD_READ : READ_DATA, SLOT_A + slot * SECTOR_SIZE,
-                      p, sizeof(*p));
+    return read_bytes(READ_DATA, SLOT_A + slot * SECTOR_SIZE, p, sizeof(*p));
 }
 
 /* 每次扫描两个副本。通信失败原样上报，不能把读失败的槽当成可擦除的空槽。 */

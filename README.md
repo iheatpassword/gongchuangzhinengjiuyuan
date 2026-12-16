@@ -11,7 +11,7 @@ STM32H723VGT6 + FreeRTOS 履带小车固件。CubeMX 生成底层工程，手写
 
 | 项目 | 状态 |
 |---|---|
-| Debug 固件（A 批 + B1 航向实验） | FLASH 116780 B / 1 MB（11.14%），DTCMRAM 34072 B / 128 KB（25.99%） |
+| Debug 固件（A 批 + B1 航向实验 + N10/USART10 驱动） | FLASH 120932 B / 1 MB（11.53%），DTCMRAM 34752 B / 128 KB（26.51%） |
 | 构建 | `cmake --preset Debug` + `cmake --build --preset Debug` |
 | 烧录 | CMSIS-DAP 探针 + OpenOCD（`program ... verify reset exit`） |
 | 调试串口 USART1 | ✅ 收发都验证过（VOFA+ FireWater 文本日志） |
@@ -21,6 +21,7 @@ STM32H723VGT6 + FreeRTOS 履带小车固件。CubeMX 生成底层工程，手写
 | 舵机 | ✅ 驱动正常（0/90/180 都动）；角度行程与方向未细测，暂不影响 |
 | 软件急停 / 看门狗 | ✅ **架空带速实测**：300 mm/s 时下个遥测样本（17.5 ms 后）已见 latched/cmd=0/duty=0，约138 ms 实测转速降到<5 rpm，锁存期间注入新速度无效，clear 后不自动恢复；运行时 IWDG 复位后输出0并约250 ms自由滑停 |
 | 当前串口链路 | **UART3=WCH COM18**（VID_1A86/PID_8012，用户换线接入），**UART1=HORCO COM30**(`1b207a35`)；此前HORCO COM19(`a60fe966`)已不在位。WCH已验证遥测v2收发/20Hz静置连续无缺口/0x05改频/0x06/0x07/急停；50Hz压测曾有丢帧，建议20Hz |
+| N10 激光雷达（USART10） | ✅ 换 **USART10（PE2=RX/PE3=TX，230400 8N1）** 后已实板识别：`valid=1`、约 10 Hz、`frames_ok` 持续增长到 6914、`checksum_errors=0`；帧 `speed_us=4156–4168`、`scan_hz_x100=999–1002`、距离/角度随场景变化。解析器主机单测 161 checks。参数 Flash 改单线读后 `dump` 仍加载原 W25Q128 参数。详见 [n10_lidar README](Core/App/n10_lidar/README.md) |
 | 底盘速度环 | ⚠️ 候选 `kp=3.5,ki=18,kd=0,ff=2.8,db=30` 已存实板Flash、源码默认未改。架空100–500mm/s/反向/原地转数据良好；落地已过100mm/s短测与**3s带载**：稳态约40.40±1.51/40.59±1.23rpm（目标41），编码器估算总位移约291mm、yaw约-0.19°，能平稳起步/直行/停稳；200/300mm/s及落地转向航向仍待测 |
 | 航向闭环 | ⚠️ 架空带v外环已实测输出差速（误差+10°→w正→右轮快/左轮慢），直接回归/手转/故障通过；**支架固定车体未真转，yaw收敛、打滑、带载增益尚未验收** |
 | B1 航向保持 / 遥测 v2 | ✅/⚠️ WCH20Hz实收v2 CRC0无缺口；0x06/0x07、v=0不驱动轮、手转左90° yaw↓90.26°/误差-9026cdeg、IMU失效约75ms进mode2均实测；初版增益在误差10°持续时输出200→345mrad/s（未饱和），**真实转向响应/精度未验** |
@@ -37,16 +38,21 @@ STM32H723VGT6 + FreeRTOS 履带小车固件。CubeMX 生成底层工程，手写
 | 调试串口 USART1 | TX **PA9** / RX **PA10** | 115200 8N1。控制台命令 + 日志输出；接探针的 USB 串口（本机 COM30） |
 | 姿态模块 USART2 | TX **PD5** / RX **PD6** | 115200 8N1。汇电籽-601（ICM42688），模块 TX→PD6、模块 RX→PD5 |
 | 上位机 USART3 | TX **PD8** / RX **PD9** | 115200 8N1。二进制 `0x01..0x07` 下行、`0x81` 遥测v2/`0xFF` 错帧上行 |
+| N10 激光雷达 USART10 | TX **PE3 (AF11)** / RX **PE2 (AF4)** | **230400 8N1**，无流控。N10 绿 TX→PE2、黄 RX→PE3（可选）；N10 用 5 V 供电、与 MCU 共地。已实测识别，约 10 Hz |
 | 左电机 | AIN1 **PA2**、AIN2 **PA4**、PWM **PB14**（TIM12_CH1） | TB6612，`invert_direction=1` |
 | 右电机 | BIN1 **PD10**、BIN2 **PD11**、PWM **PB15**（TIM12_CH2） | TB6612，`invert_direction=1` |
 | 左编码器 | TIM2_CH1 **PA0** / CH2 **PA1** | 软件反相开启（`invert=true`） |
 | 右编码器 | TIM3_CH1 **PC6** / CH2 **PC7** | 不反相 |
 | 舵机 | TIM4_CH1 **PD12** | 50 Hz，0.5–2.5 ms ↔ 0–180° |
-| 参数存储 | OCTOSPI1 → W25Q128 | 末尾 8 KiB 双扇区，带版本号 + CRC |
+| 参数存储 | OCTOSPI1 → W25Q128 | 末尾 8 KiB 双扇区，带版本号 + CRC；PE2 改 USART10_RX 后只用单线读(03h)/写(02h)，PA6(HOLD#) 固定高 |
 | 按键 | KEY1 PD2 / KEY2 PD3 / KEY3 PD4 / KEY4 PB9 | 已编译，**未使用** |
 | LED | LED1 PE0 / LED2 PE1 / LED3–LED7 PE4–PE8 | 已编译，**未使用** |
 
 MCU：STM32H723VGT6（LQFP100），CPU 520 MHz，HSE + PLL。
+
+> 引脚复用提示：**PE2 同时连接 W25Q128 的 OCTOSPI1_IO2/WP#**。USART10 占用 PE2 后，固件不再用四线
+> 读 Flash（统一 03h 单线读），并在 `octospi.c` 把 PA6(IO3/HOLD#) 固定输出高。实测切换后
+> `dump` 仍能加载原 W25Q128 参数（`param_l/r:3.5,18,0,2.8,30`）。详见 [n10_lidar README §8](Core/App/n10_lidar/README.md)。
 
 ---
 
@@ -60,6 +66,7 @@ Core/
     log/app_log.c           日志：统一格式化出口
     motor_control/          底盘：差速运动学 + 双轮速度闭环 + 舵机 + 参数持久化 + 急停 + 遥测
     uart_icm42688/          601 姿态模块解析
+    n10_lidar/              N10 激光雷达：纯 C 协议解析 + USART10 解析任务 + 主机单测
   BSP/                      设备层
     uart/ motor/ encoder/ pid/ storage/ led/ key/ platform_*/ watchdog/
   Src/main.c                入口（时钟/外设初始化）
@@ -146,6 +153,7 @@ uart_board_init();       /* BSP：UART + 接收缓冲 + 发送任务 */
 app_log_init(uart1);     /* 日志出口 */
 comm_init();             /* 通信任务：启动收发 */
 icm42688_init(NULL);     /* 601：启动 USART2 接收 + 解析任务（上电软复位+校准 ~5.5 s） */
+n10_lidar_init();        /* N10：启动 USART10 接收 + 解析任务（雷达上电自动输出，~10 Hz） */
 motor_control_init();    /* 底盘：编码器/电机/舵机 + 10 ms 控制任务 */
 ```
 
@@ -158,6 +166,7 @@ motor_control_init();    /* 底盘：编码器/电机/舵机 + 10 ms 控制任�
 | `motor` | 5 | 512 | 10 ms | 急停/普通命令队列 → 编码器测速 → 差速运动学 → 双轮 PID → PWM；50 Hz 打 `pid_l/pid_r`；20 Hz 遥测；喂 IWDG；停车后处理 Flash |
 | `comm` | 4 | 384 | 事件驱动 | USART3 二进制帧（0x01/0x02）+ USART1 文本行 → 分发 |
 | `icm42688` | 4 | 384 | 帧驱动 | 解析 601 上报，维护最新姿态；1 Hz 自动打 `imu:` |
+| `n10` | 4 | 384 | 帧驱动 | 从 USART10 取字节、N10 滑动窗口解析/校验，维护最近一帧 N10 快照；首次/恢复打 `n10:READY`，超 500 ms 打 `n10:NODATA` |
 | `uarttx` ×3 | 3 | 256 | 帧驱动 | 每个 UART 一个发送任务，帧不交错 |
 | `log` | 1 | 768 | 队列驱动 | 格式化 + 异步发送 |
 | `defaultTask` | Normal | 256 | 1 ms | CubeMX 默认，空转 |
@@ -174,6 +183,7 @@ USART1 (PA9/PA10, 调试控制台) ─┐
 USART3 (PD8/PD9, 上位机) ──────┘        ├─ USART3: 0x01 速度 / 0x02 舵机 → motor 任务
                                         └─ USART1: 文本命令 (stat/imu/cal/pid/ff/store/dump/help)
 USART2 (PD5/PD6, 601 IMU) ─→ icm42688 任务 ─→ icm42688_data_t（查询接口）
+USART10 (PE2/PE3, N10 雷达) ─→ n10 任务（58 B 帧/累加和/重同步）─→ n10_lidar_data_t（查询接口）
 任意任务 → app_log_*() → log 队列 → log 任务 → uart1 异步发送 → 50/1 Hz 日志
 motor 任务 → 遥测帧 0x81（v1，56 B payload）→ USART3 异步发送，默认 20 Hz
 USART3 ← comm：0x01 速度 / 0x02 舵机 / 0x03 急停 / 0x04 解除 / 0x05 频率 / 0x06 航向保持 / 0x07 退出航向
@@ -192,7 +202,7 @@ USART3 ← comm：0x01 速度 / 0x02 舵机 / 0x03 急停 / 0x04 解除 / 0x05 �
 
 | 命令 | 例子 | 说明 |
 |---|---|---|
-| `stat` | `stat` | 打印 uart1/uart3 统计，以及 `imu_stats/log_stats/ctrl_stats/reset_cause/task_stack/heap_stats/proto_stats`；字段见 §5.4 |
+| `stat` | `stat` | 打印 uart1/uart3/uart10 统计，以及 `imu_stats/n10_stats/log_stats/ctrl_stats/reset_cause/task_stack/heap_stats/proto_stats`；字段见 §5.4 |
 | `imu` | `imu` | 打印最近一帧姿态：`imu:yaw,pitch,roll`（无数据 `imu:NODATA`） |
 | `cal` | `cal` | 触发 601 `0x10` 静止校准（约 5 s，期间须静止） |
 | `pid` | `pid:0,3,12,0` | `pid:<0左\|1右>,<kp>,<ki>,<kd>`，入队后由 motor 任务生效，回 `param:PID_OK` |
@@ -202,6 +212,7 @@ USART3 ← comm：0x01 速度 / 0x02 舵机 / 0x03 急停 / 0x04 解除 / 0x05 �
 | `help` | `help` | 打印命令列表 |
 | `stop` | `stop` | **锁存软件急停**：下个控制周期零目标/零占空比刹车；等同二进制 `0x03` |
 | `clear` | `clear` | 解除急停：仅静止时生效；丢弃积压指令、不恢复旧速度；等同 `0x04` |
+| `n10` | `n10` / `n10:stat` / `n10:start` / `n10:stop` | N10 诊断摘要/统计；`start/stop` 是**雷达旋转电机**启停（188 B 指令，无 ACK），与车辆急停无关 |
 
 错误回显：参数非法 → `console:ERR`；未知命令 → `console:UNKNOWN`。
 超过 64 字节的行整行丢弃，等下一个换行重新同步。
@@ -281,6 +292,7 @@ Python 上位机工具、遥测字段表与台架步骤见 [tools/host/README.md
 | 标签 | 字段顺序 |
 |---|---|
 | `imu_stats` | 有效帧数、错误数、icm 任务剩余栈（word） |
+| `n10_stats` | N10 数据是否新鲜、最近合法帧年龄 ms、成功帧数、校验和错误次数、重同步丢弃字节数、n10 任务剩余栈（word） |
 | `log_stats` | 成功入队、队列满丢弃、格式错误、发送失败 |
 | `ctrl_stats` | 控制周期数、overrun 次数、最大迟到 ms、急停进入次数、遥测序号、遥测发送失败数、`estop_latched`、`watchdog_enabled` |
 | `reset_cause` | 启动时捕获的原始 `RCC->RSR`；`0x04000000` 位为 IWDG1 复位标志 |
@@ -289,6 +301,31 @@ Python 上位机工具、遥测字段表与台架步骤见 [tools/host/README.md
 | `proto_stats` | 非法帧/坏校验总数、上次放行日志后被合并的条数 |
 
 `proto:ERR` 现在最多每秒写一条；被限速合并的条数随下一条日志输出 `proto_suppressed:<n>`。这些统计是快照，`stat` 自身也走日志队列，如果 `log_stats` 的 `dropped` 非零，个别日志行（包括 `stat` 行）仍可能丢失，不代表控制任务没运行。遥测在 USART3 单独发送，不受 USART1 日志队列影响。
+
+### 5.5 USART10 · N10 激光雷达（230400 8N1）
+
+- 引脚 **PE2=USART10_RX ← N10 绿 TX**（必需），**PE3=USART10_TX → N10 黄 RX**（仅发启停命令时需要）；
+  N10 红 VCC 接 **5 V**、黑 GND 共地，信号为 3.3 V TTL。
+- 雷达上电自动以 230400 输出点云，**58 B/帧**：`A5 5A 3A | speed(2,us) | start_angle(2,×100) |
+  16×(distance_mm(2)+intensity(1)) | end_angle(2,×100) | sum8`；多字节大端，校验是 Byte0..Byte56
+  的 8 位累加和（不是 CRC8）。`0xFFFF` 距离为官方无效点。
+- `n10` 任务（优先级 4、栈 384 words）在 BSP 的 USART10 环形缓冲上做滑动窗口拼帧/重同步，
+  只保留最近一帧；500 ms 无新合法帧判失效。后续控制/避障调用 `n10_lidar_read()` 取快照，
+  角度可用 `n10_frame_point_angle_cdeg()` 按官方 ROS 驱动方式插值（0.01° 单位）。
+- 控制台：`n10` 打 `n10_stats` + `n10_frame`；`n10:stat` 只打统计；`n10:start`/`n10:stop`
+  投递雷达电机启停。事件日志 `n10:READY`/`n10:NODATA`/`n10_ctrl:*`。**`n10:stop` 只停雷达，
+  不是车辆急停。** 详细接线、字段、API 与测试见 [Core/App/n10_lidar/README.md](Core/App/n10_lidar/README.md)。
+- **PE2 与 W25Q128 的 OCTOSPI1_IO2 复用**：USART10 占用 PE2 后，参数 Flash 改为单线读、PA6(IO3/HOLD#)
+  固定输出高；已实测复位后 `dump` 加载原 W25Q128 参数 `3.5,18,0,2.8,30`，并临时
+  `ff:0,2.8,31`→`store:1`（`SAVED`）→恢复 `ff:0,2.8,30`→`store:1`→复位 `LOADED` 通过，
+  单线读/写/掉电保持正常。
+- 状态（2026-12-17 实测）：换到 USART10 后**已正常识别真实 N10 点云**。约上电数秒 `n10` 返回
+  `n10_stats:1,1,2566,0,1,275`、`n10_frame:4166,3853,5052,1000,3445,12,15`；随后
+  `frames_ok` 5792→6630→6914 持续增长、`valid=1`、`age_ms=1–2`、`checksum_errors=0`，
+  `speed_us=4156–4168` → `scan_hz_x100=999–1002`（约 10 Hz），最小距离随场景变化（526/767/3445 mm）。
+  `uart10` 累计 `rx_bytes=401013,rx_dropped=0`；`format_errors=1`/`rx_errors=1` 是上电首字节的一次
+  毛刺，之后不再增长。`heap_stats=4936,4936`、n10 栈余 275 word。`n10:start/stop` 在真实雷达上
+  未专门复测，仍以默认上电自动出数为准。详见 [模块 README §7](Core/App/n10_lidar/README.md)。
 
 ---
 
@@ -339,6 +376,7 @@ v,w ──差速运动学──▶ 左/右目标 rpm ──斜坡──▶ PID(�
 | 电机极性 | `+duty`（开环 `+300`）= **前进**，两轮一致 |
 | 编码器 | 前进 → 计数增加（rpm 为正），左 TIM2 反相、右 TIM3 不反相，均已验证 |
 | IMU 安装 | **平装，yaw 即航向**：车头左转 yaw 减小、右转增大；车头下压 pitch 增大；左倾 roll 增大 → **不需要软件适配** |
+| N10 激光雷达（USART10） | **PE2=RX / PE3=TX，230400 8N1 实测正常**：`valid=1`、约 10 Hz、`frames_ok` 持续增长到 6914、`checksum_errors=0`；`format_errors` 仅上电首字节计 1；`dump` 仍加载 W25Q128 原参数 |
 | 舵机 | 0/90/180 都转动正常；具体角度线性 / 方向未细测（暂不影响控制） |
 
 **编码器静止漂移排查**（3 × 60 s 窗口）：只出现 1 次单点阶跃（左轮 −1029 counts、右轮 +2，同一采样时刻），其余 179 s 完全不动 → 判定为偶发噪声，非持续漂移。若以后频繁出现，先查编码器 A/B 上下拉（TIM2/TIM3 输入目前是 `GPIO_NOPULL`）与走线屏蔽。
@@ -451,6 +489,7 @@ v,w ──差速运动学──▶ 左/右目标 rpm ──斜坡──▶ PID(�
 6. `app_log` 队列扩为深度16、低优先级；实测 dropped=0、heap 6872B，但极端日志洪泛仍可能满；调参数据以 USART3 CSV 为准。`proto:ERR` 已限速。
 7. 栈溢出钩子已开启但未故意注入触发；`Error_Handler()`无串口输出仅LED3；按键/LED未作为用户功能。舵机行程/方向未精确标定，`0x02`异步执行且锁存期间丢弃——后续抬抛物线框前先标定。
 8. `motor_board_init.c` 右轮注释仍旧；零占空比现在先清CCR再刹车。`CMD_FRESH`开机假置位已修复，复位/解除后仅真实收到上位机速度才置位。
+9. **N10/USART10 已实板识别，下一步才可接入避障**：PE2/PE3 已收到并解析真实点云（10 Hz、`frames_ok` 持续增长、校验错 0、`valid=1`），点云坐标/量程过滤和避障策略尚未实现；`n10:start/stop` 在真实雷达上未专门复测；W25Q128 单线读/写/复位加载已实测（原参数已恢复）；PE2 同时是 W25Q128 IO2/WP#，由 N10 TX 驱动，勿写状态寄存器。
 
 ---
 

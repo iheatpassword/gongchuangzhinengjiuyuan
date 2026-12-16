@@ -104,25 +104,16 @@ void HAL_OSPI_MspInit(OSPI_HandleTypeDef* ospiHandle)
     __HAL_RCC_OCTOSPIM_CLK_ENABLE();
     __HAL_RCC_OSPI1_CLK_ENABLE();
 
-    __HAL_RCC_GPIOE_CLK_ENABLE();
     __HAL_RCC_GPIOC_CLK_ENABLE();
     __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_GPIOB_CLK_ENABLE();
     /**OCTOSPI1 GPIO Configuration
-    PE2     ------> OCTOSPIM_P1_IO2
     PC3_C     ------> OCTOSPIM_P1_IO0
     PA6     ------> OCTOSPIM_P1_IO3
     PB2     ------> OCTOSPIM_P1_CLK
     PC10     ------> OCTOSPIM_P1_IO1
     PC11     ------> OCTOSPIM_P1_NCS
     */
-    GPIO_InitStruct.Pin = GPIO_PIN_2;
-    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
-    GPIO_InitStruct.Pull = GPIO_NOPULL;
-    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-    GPIO_InitStruct.Alternate = GPIO_AF9_OCTOSPIM_P1;
-    HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
-
     GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_10|GPIO_PIN_11;
     GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
@@ -147,6 +138,15 @@ void HAL_OSPI_MspInit(OSPI_HandleTypeDef* ospiHandle)
   /* USER CODE BEGIN OCTOSPI1_MspInit 1 */
     /* 板上 IO0 接 PC3_C，通过片内模拟开关连接到 PC3 的数字复用功能。 */
     HAL_SYSCFG_AnalogSwitchConfig(SYSCFG_SWITCH_PC3, SYSCFG_SWITCH_PC3_CLOSE);
+    /* PE2 原为 OCTOSPI1_IO2，现让给 USART10_RX（N10 雷达）：
+     * W25Q128 改用单线命令/单线读(03h)，不再需要 OSPI 驱动 IO2。
+     * PA6/IO3 是 W25Q128 的 HOLD#，固定输出高电平，避免 Flash 通信被暂停。 */
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_6, GPIO_PIN_SET);
+    GPIO_InitStruct.Pin = GPIO_PIN_6;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
   /* USER CODE END OCTOSPI1_MspInit 1 */
   }
 }
@@ -164,15 +164,12 @@ void HAL_OSPI_MspDeInit(OSPI_HandleTypeDef* ospiHandle)
     __HAL_RCC_OSPI1_CLK_DISABLE();
 
     /**OCTOSPI1 GPIO Configuration
-    PE2     ------> OCTOSPIM_P1_IO2
     PC3_C     ------> OCTOSPIM_P1_IO0
     PA6     ------> OCTOSPIM_P1_IO3
     PB2     ------> OCTOSPIM_P1_CLK
     PC10     ------> OCTOSPIM_P1_IO1
     PC11     ------> OCTOSPIM_P1_NCS
     */
-    HAL_GPIO_DeInit(GPIOE, GPIO_PIN_2);
-
     HAL_GPIO_DeInit(GPIOC, GPIO_PIN_3|GPIO_PIN_10|GPIO_PIN_11);
 
     HAL_GPIO_DeInit(GPIOA, GPIO_PIN_6);
@@ -188,4 +185,3 @@ void HAL_OSPI_MspDeInit(OSPI_HandleTypeDef* ospiHandle)
 /* USER CODE BEGIN 1 */
 
 /* USER CODE END 1 */
-

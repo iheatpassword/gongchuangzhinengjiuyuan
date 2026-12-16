@@ -27,6 +27,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "uart_icm42688.h"
+#include "n10_lidar.h"
 #include "motor_control.h"
 #include "log/comm.h"
 #include "log/app_log.h"
@@ -84,6 +85,8 @@ void MX_FREERTOS_Init(void) {
   if (comm_init() != ERR_OK)
     Error_Handler();
   if (icm42688_init(NULL) != ERR_OK)
+    Error_Handler();
+  if (n10_lidar_init() != ERR_OK)
     Error_Handler();
   if (motor_control_init() != ERR_OK)
     Error_Handler();

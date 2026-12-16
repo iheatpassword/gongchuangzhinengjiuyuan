@@ -54,6 +54,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/App/log/host_protocol.c
     Core/App/motor_control/motor_control.c
     Core/App/uart_icm42688/uart_icm42688.c
+    Core/App/n10_lidar/n10_protocol.c
+    Core/App/n10_lidar/n10_lidar.c
     Core/BSP/platform_gpio.c
     Core/BSP/platform_tim.c
 
@@ -85,6 +87,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     Core/App
     Core/App/motor_control
     Core/App/uart_icm42688
+    Core/App/n10_lidar
     Core/BSP
     Core/BSP/uart
     Core/BSP/led
@@ -115,4 +118,3 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
 
     # Add user defined libraries
 )
-

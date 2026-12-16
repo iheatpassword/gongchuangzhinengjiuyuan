@@ -17,6 +17,7 @@
 | `comm`（`comm_run`） | `comm_init()` | 4 | 384 words | 从 BSP 环形缓冲取字节，拼行/收二进制帧，查命令表**分发**；不做耗时操作 |
 | `motor`（`motor_control_task`） | `motor_control_init()` | 5 | 512 words | 10 ms 周期：编码器测速、差速运动学、双轮 PID，50 Hz 输出 `pid_l`/`pid_r` 调参日志 |
 | `icm42688`（`icm42688_task`） | `icm42688_init()` | 4 | 384 words | 解析汇电籽-601 上报帧，维护最新姿态/原始数据 |
+| `n10`（`n10_lidar_task`） | `n10_lidar_init()` | 4 | 384 words | 从 USART10 取 N10 字节，滑动窗口解析/累加和校验 58 B 点云帧，维护最近一帧与统计；启停指令也由该任务发送（该 USART10 不建发送任务） |
 | `log`（`log_task`） | `app_log_init()` | 1 | 768 words | 日志格式化并交给串口异步发送队列 |
 | `uarttx`（`uart_tx_task`） | `uart_stm32_init()` | 3 | 256 words | 每个 UART 实例一个：从发送消息队列取整帧、串行发出（多任务安全） |
 | `defaultTask`（`StartDefaultTask`） | CubeMX 生成 | Normal | 256 words | CubeMX 默认任务，只做 `osDelay(1)` 空转；**不放业务逻辑** |
@@ -31,6 +32,7 @@ uart_board_init();      /* BSP：UART + 接收缓冲 + 发送任务 */
 app_log_init(uart1);    /* 日志出口 */
 comm_init();            /* 通信模块：启动接收 + 创建 comm 任务 */
 icm42688_init(NULL);      /* 601 模块：启动 USART2 接收 + 创建解析任务 */
+n10_lidar_init();         /* N10 雷达：启动 USART10 接收 + 创建解析任务 */
 motor_control_init();     /* 底盘：编码器/电机初始化 + 10 ms 控制任务 */
 ```
 
@@ -46,6 +48,7 @@ USART1（调试控制台）中断 ─┴→ 各自的 BSP 环形缓冲
    └─ comm 任务：uart_read() 分别取两个口
         ├─ USART3 → 二进制帧 → 0x01 速度 / 0x02 舵机 → 电机任务
         └─ USART1 → 文本行 → stat / imu / cal / pid / ff / store / dump / help
+USART10（PE2/PE3，N10 雷达） → n10 任务（58 B 帧/累加和/重同步） → n10_lidar_data_t → n10_lidar_read()
 日志：任意任务 → app_log_*() → 日志任务 → uart_write_async(uart1) → 串口发送任务
 ```
 

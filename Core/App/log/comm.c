@@ -1,6 +1,7 @@
 #include "comm.h"
 
 #include "uart_icm42688.h"
+#include "n10_lidar.h"
 #include "motor_control.h"
 #include "log/app_log.h"
 #include "log/host_protocol.h"
@@ -58,6 +59,7 @@ static int comm_handle_store(const char *args, size_t len);
 static int comm_handle_dump(const char *args, size_t len);
 static int comm_handle_stop(const char *args, size_t len);
 static int comm_handle_clear(const char *args, size_t len);
+static int comm_handle_n10(const char *args, size_t len);
 
 /* 以后加电机/舵机只需加一行表项和处理函数。 */
 static const command_entry_t commands[] = {
@@ -71,6 +73,7 @@ static const command_entry_t commands[] = {
     {"dump", comm_handle_dump},
     {"stop", comm_handle_stop},
     {"clear", comm_handle_clear},
+    {"n10", comm_handle_n10},
 };
 
 /* ------------------------------------------------------------------ */
@@ -196,14 +199,16 @@ static void handle_packet(uint8_t cmd, const uint8_t *payload, uint32_t len)
 
 static int comm_handle_stat(const char *args, size_t len)
 {
-    static const char *const tags[2] = { "uart1", "uart3" };
-    uart_base_t *const ports[2] = { COMM_CONSOLE_UART, COMM_HOST_UART };
+    static const char *const tags[3] = { "uart1", "uart3", "uart10" };
+    uart_base_t *const ports[3] = {
+        COMM_CONSOLE_UART, COMM_HOST_UART, uart10,
+    };
 
     (void)args;
     if (len)
         return ERR_INVAL;
 
-    for (unsigned i = 0; i < 2u; ++i) {
+    for (unsigned i = 0; i < 3u; ++i) {
         uart_stats_t st;
         int rc = uart_get_stats(ports[i], &st);
         if (rc != ERR_OK)
@@ -224,6 +229,18 @@ static int comm_handle_stat(const char *args, size_t len)
             icm42688_stack_free_words(),
         };
         (void)app_log_u32("imu_stats", values, 3u);
+    }
+
+    {
+        n10_lidar_status_t n10;
+        if (n10_lidar_get_status(&n10) == ERR_OK) {
+            const uint32_t values[6] = {
+                n10.valid ? 1u : 0u, n10.age_ms,
+                n10.frames_ok, n10.checksum_errors, n10.format_errors,
+                n10_lidar_stack_free_words(),
+            };
+            (void)app_log_u32("n10_stats", values, 6u);
+        }
     }
 
     {
@@ -278,11 +295,12 @@ static int comm_handle_help(const char *args, size_t len)
     if (len)
         return ERR_INVAL;
 
-    app_log_text("help", "stat imu cal dump help stop clear");
+    app_log_text("help", "stat imu cal n10 dump help stop clear");
     app_log_text("help", "pid:<0|1>,<kp>,<ki>,<kd> ff:<0|1>,<kff>,<db>");
     app_log_text("help", "store:<0 load|1 save|2 default>");
     app_log_text("help", "bin:01=vel 02=servo 03=estop 04=clear 05=hz 06=yawhold 07=yawrel");
     app_log_text("help", "text: USART1   bin+telem: USART3");
+    app_log_text("help", "n10[:stat|start|stop]  USART10 230400 8N1");
     return ERR_OK;
 }
 
@@ -352,6 +370,80 @@ static int comm_handle_clear(const char *args, size_t len)
     if (len != 0u)
         return ERR_INVAL;
     return motor_control_handle_clear_estop();
+}
+
+/* ------------------------------------------------------------------ */
+/* N10 激光雷达（USART1 文本诊断）                                       */
+/* ------------------------------------------------------------------ */
+
+static void n10_log_status(const n10_lidar_status_t *status)
+{
+    const uint32_t values[6] = {
+        status->valid ? 1u : 0u, status->age_ms,
+        status->frames_ok, status->checksum_errors, status->format_errors,
+        n10_lidar_stack_free_words(),
+    };
+    (void)app_log_u32("n10_stats", values, 6u);
+}
+
+static int comm_handle_n10(const char *args, size_t len)
+{
+    n10_lidar_status_t status;
+
+    if (len == 0u) {
+        int rc = n10_lidar_get_status(&status);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        n10_log_status(&status);
+
+        n10_lidar_data_t data;
+        if (n10_lidar_read(&data)) {
+            uint32_t min_dist = 0u;
+            uint32_t min_index = 0u;
+            uint32_t min_intensity = 0u;
+
+            /* 只用于诊断摘要：跳过 0xFFFF 无效点和 0 距离。 */
+            for (uint32_t i = 0u; i < N10_POINTS_PER_FRAME; ++i) {
+                uint32_t d = data.frame.points[i].distance_mm;
+                if (d == 0u || d == N10_INVALID_DISTANCE_MM) {
+                    continue;
+                }
+                if (min_dist == 0u || d < min_dist) {
+                    min_dist = d;
+                    min_index = i;
+                    min_intensity = data.frame.points[i].intensity;
+                }
+            }
+
+            const uint32_t frame[7] = {
+                data.frame.speed_us,
+                data.frame.start_angle_cdeg,
+                data.frame.end_angle_cdeg,
+                n10_frame_scan_hz_x100(&data.frame),
+                min_dist, min_index, min_intensity,
+            };
+            (void)app_log_u32("n10_frame", frame, 7u);
+        } else {
+            (void)app_log_text("n10_frame", "NODATA");
+        }
+        return ERR_OK;
+    }
+
+    if (len == 4u && memcmp(args, "stat", 4u) == 0) {
+        int rc = n10_lidar_get_status(&status);
+        if (rc == ERR_OK) {
+            n10_log_status(&status);
+        }
+        return rc;
+    }
+    if (len == 5u && memcmp(args, "start", 5u) == 0) {
+        return n10_lidar_request_motor(true);
+    }
+    if (len == 4u && memcmp(args, "stop", 4u) == 0) {
+        return n10_lidar_request_motor(false);
+    }
+    return ERR_INVAL;
 }
 
 /* ------------------------------------------------------------------ */
