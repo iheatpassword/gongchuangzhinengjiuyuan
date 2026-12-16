@@ -20,7 +20,7 @@
  *   0x07 退出航向   LEN=0   回直接速度模式；清旧速度，必须重新发0x01
  *
  * 上行命令：
- *   0x81 周期遥测   v3 LEN=88（兼容解析v2 LEN=64 / v1 LEN=56），布局见 host_telemetry_pack()
+ *   0x81 周期遥测   v4 LEN=92（兼容解析v3 LEN=88 / v2 LEN=64 / v1 LEN=56），布局见 host_telemetry_pack()
  *   0xFF 未知/非法命令应答，LEN=1，payload 为原命令码
  */
 
@@ -35,10 +35,11 @@
 #define HOST_CMD_TELEMETRY      0x81u
 #define HOST_CMD_ERROR          0xFFu
 
-#define HOST_TELEMETRY_VERSION      3u
+#define HOST_TELEMETRY_VERSION      4u
+#define HOST_TELEMETRY_V4_SIZE      92u
 #define HOST_TELEMETRY_V3_SIZE      88u
 #define HOST_TELEMETRY_V2_SIZE      64u
-#define HOST_TELEMETRY_PAYLOAD_SIZE HOST_TELEMETRY_V3_SIZE
+#define HOST_TELEMETRY_PAYLOAD_SIZE HOST_TELEMETRY_V4_SIZE
 #define HOST_TELEMETRY_V1_SIZE      56u
 #define HOST_TELEMETRY_HZ_DEFAULT   20u
 #define HOST_TELEMETRY_HZ_MAX       50u
@@ -60,7 +61,7 @@
 #define HOST_MODE_YAW_FAULT 2u
 
 typedef struct {
-    uint8_t version;      /* 写入快照的协议版本：1、2 或 3 */
+    uint8_t version;      /* 写入快照的协议版本：1、2、3 或 4 */
     uint16_t flags;
     uint8_t mode;
     uint32_t sequence;
@@ -101,10 +102,13 @@ typedef struct {
     uint16_t safety_max_latency_ms;  /* READY且运动时最坏最新帧年龄 */
     uint32_t safety_last_brake_ms;   /* 最近一次安全层强制制动时的 uptime_ms；无=0xFFFFFFFF */
     uint16_t safety_last_brake_age_ms; /* 距最近制动毫秒；无=0xFFFF */
+    /* v4 新增 4 字节（offset 88..91）：航向外环调试量。v1/v2/v3 发送时不存在。 */
+    int16_t heading_i_mrad_s;        /* 航向积分项，rad/s*1000，CCW 正 */
+    int16_t heading_w_limit_mrad_s;  /* 当前 v 下可行的 |w| 上限，rad/s*1000 */
 } host_telemetry_t;
 
 /*
- * 将快照按 t->version 编码为 v1 56 / v2 64 / v3 88 字节小端 payload（不含帧/CRC）。
+ * 将快照按 t->version 编码为 v1 56 / v2 64 / v3 88 / v4 92 字节小端 payload（不含帧/CRC）。
  * 返回写入字节数；容量不足或参数为空返回 0。纯 C，无 RTOS/硬件依赖。
  */
 size_t host_telemetry_pack(uint8_t *out, size_t capacity,

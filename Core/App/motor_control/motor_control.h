@@ -19,6 +19,7 @@
  *   ff:<0|1>,<kff>,<deadband>     前馈增益与起步补偿；入队后生效
  *   store:<0|1|2>                 0=从 Flash 加载 1=保存 2=恢复默认
  *   dump[:0]                      由电机任务打印当前参数
+ *   head:<kp>,<ki>,<wmax>         航向外环 RAM 调参（不落 Flash；仅 DIRECT 且静止生效）
  *   stop                          锁存软件急停（等同二进制 0x03）
  *   clear                         解除急停（静止时才生效，等同 0x04）
  *
@@ -39,6 +40,7 @@ typedef enum {
     MOTOR_TEXT_FF,
     MOTOR_TEXT_STORE,
     MOTOR_TEXT_DUMP,
+    MOTOR_TEXT_HEADING,
 } motor_text_cmd_t;
 
 typedef struct {

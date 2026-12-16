@@ -268,6 +268,55 @@ class TelemetryTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             decode_telemetry(bytes(payload + b"\x00"))
 
+    def test_v4_heading_diag_roundtrip_and_v3_defaults(self) -> None:
+        status = Telemetry(
+            version=4, flags=TelemetryFlags.YAW_HOLD | TelemetryFlags.CMD_FRESH | TelemetryFlags.IMU_VALID,
+            mode=1, sequence=0x01020304, uptime_ms=123456, estop_count=0, ctrl_overruns=0,
+            ctrl_max_late_ms=1, telemetry_hz=20, cmd_v_mm_s=100, cmd_w_mrad_s=205,
+            meas_v_mm_s=98, meas_w_mrad_s=180, meas_rpm_left=40.2, meas_rpm_right=47.8,
+            target_rpm_left=33, target_rpm_right=48, duty_left=150, duty_right=200,
+            yaw_deg=17.25, imu_age_ms=2, telemetry_drops=0,
+            yaw_target_cdeg=1000, yaw_error_cdeg=953, yaw_cmd_mrad_s=205, reserved=0,
+            safety_state=1, safety_coverage_pct=100, safety_fresh_sectors=72, safety_flags=0,
+            safety_reason=0, safety_nearest_mm=873, safety_nearest_angle_cdeg=8750,
+            safety_front_mm=1322, safety_frame_age_ms=2, safety_latch_count=3,
+            safety_max_latency_ms=4, safety_last_brake_ms=0xFFFFFFFF, safety_last_brake_age_ms=65535,
+            heading_i_mrad_s=-123, heading_w_limit_mrad_s=800,
+        )
+        frame = telemetry_frame(status)
+        self.assertEqual(len(frame), 98)
+        self.assertEqual(frame[4], 92)
+        self.assertEqual(frame[5], 4)
+        decoded = decode_telemetry(frame[5:-1])
+        self.assertEqual(decoded.version, 4)
+        self.assertEqual(decoded.heading_i_mrad_s, -123)
+        self.assertEqual(decoded.heading_w_limit_mrad_s, 800)
+        self.assertEqual(decoded.yaw_error_cdeg, 953)
+        self.assertEqual(decoded.safety_nearest_angle_cdeg, 8750)
+        self.assertEqual(decoded.safety_last_brake_ms, 0xFFFFFFFF)
+
+        # v3 frames still decode and default the v4 tail to zero.
+        old = Telemetry(
+            version=3, flags=TelemetryFlags(0), mode=0, sequence=1, uptime_ms=2,
+            estop_count=0, ctrl_overruns=0, ctrl_max_late_ms=0, telemetry_hz=20,
+            cmd_v_mm_s=0, cmd_w_mrad_s=0, meas_v_mm_s=0, meas_w_mrad_s=0,
+            meas_rpm_left=0.0, meas_rpm_right=0.0, target_rpm_left=0,
+            target_rpm_right=0, duty_left=0, duty_right=0, yaw_deg=0.0,
+            imu_age_ms=0, telemetry_drops=0,
+        )
+        old_frame = telemetry_frame(old)
+        self.assertEqual(len(old_frame), 94)
+        old_decoded = decode_telemetry(old_frame[5:-1])
+        self.assertEqual(old_decoded.version, 3)
+        self.assertEqual(old_decoded.heading_i_mrad_s, 0)
+        self.assertEqual(old_decoded.heading_w_limit_mrad_s, 0)
+
+        # v4 payload must be exactly 92 bytes.
+        with self.assertRaises(ProtocolError):
+            decode_telemetry(bytes([4]) + bytes(90))
+        with self.assertRaises(ProtocolError):
+            decode_telemetry(bytes([4]) + bytes(92))
+
     def test_stream_parser_accepts_frame_larger_than_old_64(self) -> None:
         status = Telemetry(
             version=3, flags=TelemetryFlags(0), mode=0, sequence=1, uptime_ms=1,

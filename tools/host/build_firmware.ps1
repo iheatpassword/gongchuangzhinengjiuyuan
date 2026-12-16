@@ -32,10 +32,17 @@ try {
     Write-Host "pending ninja steps: $($lines.Count)"
     foreach ($line in $lines) {
         $cmd = $line -replace '^\[\d+/\d+\]\s+', ''
-        $out = & cmd /c $cmd 2>&1
-        if ($LASTEXITCODE -ne 0) {
+        # cmake/ninja may write progress to stderr; Windows PowerShell 5 wraps
+        # that as NativeCommandError under ErrorActionPreference=Stop, so lower
+        # it just for this invocation and check the exit code explicitly.
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $out = & cmd /c $cmd 2>&1 | ForEach-Object { "$_" }
+        $buildExit = $LASTEXITCODE
+        $ErrorActionPreference = $oldEap
+        if ($buildExit -ne 0) {
             $out | Select-Object -Last 25 | ForEach-Object { Write-Host ("   " + $_) }
-            throw "build step failed ($LASTEXITCODE)"
+            throw "build step failed ($buildExit)"
         }
         $out | Select-String -Pattern 'warning:|error:|FLASH:|DTCMRAM:' | ForEach-Object { Write-Host ("   " + $_.Line.Trim()) }
     }

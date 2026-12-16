@@ -35,8 +35,10 @@ size_t host_telemetry_pack(uint8_t *out, size_t capacity,
         required = HOST_TELEMETRY_V1_SIZE;
     else if (t->version == 2u)
         required = HOST_TELEMETRY_V2_SIZE;
-    else
+    else if (t->version == 3u)
         required = HOST_TELEMETRY_V3_SIZE;
+    else
+        required = HOST_TELEMETRY_V4_SIZE;
     if (capacity < required)
         return 0u;
 
@@ -82,6 +84,10 @@ size_t host_telemetry_pack(uint8_t *out, size_t capacity,
         put_u16(&out[80], t->safety_max_latency_ms);
         put_u32(&out[82], t->safety_last_brake_ms);
         put_u16(&out[86], t->safety_last_brake_age_ms);
+    }
+    if (t->version >= 4u) {
+        put_u16(&out[88], (uint16_t)t->heading_i_mrad_s);
+        put_u16(&out[90], (uint16_t)t->heading_w_limit_mrad_s);
     }
     return required;
 }

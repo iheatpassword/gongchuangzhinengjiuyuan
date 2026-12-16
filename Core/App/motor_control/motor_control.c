@@ -1,6 +1,7 @@
 #include "motor_control.h"
 
 #include "encoders.h"
+#include "heading_control.h"
 #include "log/app_log.h"
 #include "log/host_protocol.h"
 #include "motor_servo.h"
@@ -96,12 +97,9 @@
 /* 遥测里的 IMU 有效门限；超过它即使驱动 valid 未及时清也判无效。 */
 #define TELEMETRY_IMU_MAX_AGE_MS 1000u
 
-/* 航向外环（B 批初始值，需按落地旋转试验再整定）。 */
-#define HEADING_IMU_MAX_AGE_MS 250u
-#define HEADING_KP_RAD_S_PER_DEG 0.020f
-#define HEADING_KI_RAD_S_PER_DEG_S 0.005f
-#define HEADING_I_LIMIT_RAD_S 0.25f
-#define HEADING_MAX_W_RAD_S 0.80f
+/* 航向外环默认增益/包络在 heading_control.h。
+ * 601 实测约 104 Hz（stat frame_count 差值），失效门限收紧到 80 ms。 */
+#define HEADING_IMU_MAX_AGE_MS 80u
 /* 601 yaw：车头左转(CCW)时 yaw 数值减小，因此 CCW 转角 = -(Δyaw)。 */
 #define HEADING_CCW_SIGN (-1.0f)
 
@@ -129,6 +127,7 @@ typedef enum {
     MOTOR_CMD_TELEMETRY,
     MOTOR_CMD_YAW_HOLD,
     MOTOR_CMD_YAW_RELEASE,
+    MOTOR_CMD_HEADING_TUNE,
 } motor_cmd_kind_t;
 
 typedef struct {
@@ -227,8 +226,8 @@ static uint32_t reset_cause;
 static uint8_t heading_mode;
 static float heading_ref_yaw_deg;      /* 使能瞬间的原始 yaw */
 static float heading_target_ccw_deg;   /* 相对基准期望的CCW转角逐度 */
-static float heading_integral_rad_s;
-static float heading_last_error_deg;
+static heading_config_t heading_cfg;   /* 仅 motor 任务写；RAM 调参不落 Flash */
+static heading_state_t heading_state;  /* 仅 motor 任务写；get 不到，遥测快照会带出 */
 
 /* N10 碰撞安全层状态（仅 motor 任务写；get_safety 临界区拷贝）。 */
 static n10_safety_output_t safety_snapshot;
@@ -497,6 +496,12 @@ static void log_params(void)
 
     (void)app_log_f32("param_l", l, 5u);
     (void)app_log_f32("param_r", r, 5u);
+
+    const float h[3] = {
+        heading_cfg.kp_rad_s_per_deg, heading_cfg.ki_rad_s_per_deg_s,
+        heading_cfg.w_max_rad_s,
+    };
+    (void)app_log_f32("head_param", h, 3u);
 }
 
 static bool chassis_stopped(void)
@@ -547,9 +552,8 @@ static void heading_invalidate_velocity(TickType_t now)
 static void heading_enter_fault(void)
 {
     heading_mode = HOST_MODE_YAW_FAULT;
-    heading_integral_rad_s = 0.0f;
+    heading_state_reset(&heading_state);
     heading_target_ccw_deg = 0.0f;
-    heading_last_error_deg = 0.0f;
 }
 
 static void heading_apply_hold(TickType_t now, float delta_ccw_deg)
@@ -565,8 +569,7 @@ static void heading_apply_hold(TickType_t now, float delta_ccw_deg)
 
     heading_ref_yaw_deg = imu.yaw;
     heading_target_ccw_deg = delta_ccw_deg;
-    heading_integral_rad_s = 0.0f;
-    heading_last_error_deg = 0.0f;
+    heading_state_reset(&heading_state);
     heading_mode = HOST_MODE_YAW_HOLD;
     heading_invalidate_velocity(now);
     const float log_values[2] = {delta_ccw_deg, imu.yaw};
@@ -576,9 +579,8 @@ static void heading_apply_hold(TickType_t now, float delta_ccw_deg)
 static void heading_apply_release(TickType_t now)
 {
     heading_mode = HOST_MODE_DIRECT;
-    heading_integral_rad_s = 0.0f;
+    heading_state_reset(&heading_state);
     heading_target_ccw_deg = 0.0f;
-    heading_last_error_deg = 0.0f;
     heading_invalidate_velocity(now);
     (void)app_log_text("yawhold", "RELEASED");
 }
@@ -587,9 +589,8 @@ static void apply_estop(TickType_t now)
 {
     /* 先让硬件输出归零，再做日志/计数。 */
     heading_mode = HOST_MODE_DIRECT;
-    heading_integral_rad_s = 0.0f;
+    heading_state_reset(&heading_state);
     heading_target_ccw_deg = 0.0f;
-    heading_last_error_deg = 0.0f;
     heading_invalidate_velocity(now);
     wheel_force_stop(&wheel_l);
     wheel_force_stop(&wheel_r);
@@ -749,6 +750,20 @@ static void process_motor_commands(TickType_t now)
                 heading_apply_release(now);
             break;
 
+        case MOTOR_CMD_HEADING_TUNE:
+            /* RAM 调参：只允许 DIRECT 模式，静止时才改外环增益；不落 Flash。 */
+            if (heading_mode == HOST_MODE_DIRECT && !estop_latched &&
+                chassis_stopped()) {
+                heading_cfg.kp_rad_s_per_deg = command.u.tune.value[0];
+                heading_cfg.ki_rad_s_per_deg_s = command.u.tune.value[1];
+                heading_cfg.w_max_rad_s = command.u.tune.value[2];
+                log_params();
+                (void)app_log_text("param", "HEAD_OK");
+            } else {
+                (void)app_log_text("param", "HEAD_REJECT");
+            }
+            break;
+
         default:
             break;
         }
@@ -880,7 +895,7 @@ static void telemetry_service(TickType_t now, float v, float w, bool fresh)
                                           ? 0xFFFFu
                                           : telemetry_tx_drops),
         .yaw_target_cdeg = clamp_i16(heading_target_ccw_deg * 100.0f),
-        .yaw_error_cdeg = clamp_i16(heading_last_error_deg * 100.0f),
+        .yaw_error_cdeg = clamp_i16(heading_state.error_deg * 100.0f),
         .yaw_cmd_mrad_s = heading_mode == HOST_MODE_YAW_HOLD
                               ? clamp_i16(w * 1000.0f)
                               : 0,
@@ -903,6 +918,8 @@ static void telemetry_service(TickType_t now, float v, float w, bool fresh)
         .safety_last_brake_age_ms = (uint16_t)(safety_snapshot.last_stop_age_ms > 0xFFFFu
                                                    ? 0xFFFFu
                                                    : safety_snapshot.last_stop_age_ms),
+        .heading_i_mrad_s = clamp_i16(heading_state.integral_rad_s * 1000.0f),
+        .heading_w_limit_mrad_s = clamp_i16(heading_state.w_limit_rad_s * 1000.0f),
     };
 
     size_t payload_len = host_telemetry_pack(payload, sizeof(payload), &status);
@@ -961,25 +978,10 @@ static void motor_control_task(void *argument)
                 const float turned_ccw = HEADING_CCW_SIGN *
                     wrap_deg_180(imu.yaw - heading_ref_yaw_deg);
                 const float error = wrap_deg_180(heading_target_ccw_deg - turned_ccw);
-                heading_last_error_deg = error;
-
-                /* 只在实际驱动且上位机速度新鲜时修正；0速/断流不自行原地补转。 */
-                if (fresh && fabsf(v) > 0.0005f) {
-                    const float p = HEADING_KP_RAD_S_PER_DEG * error;
-                    const float unsat = p + heading_integral_rad_s;
-                    const float candidate = clampf(unsat, -HEADING_MAX_W_RAD_S,
-                                                   HEADING_MAX_W_RAD_S);
-                    const bool windup_high = unsat > HEADING_MAX_W_RAD_S && error > 0.0f;
-                    const bool windup_low = unsat < -HEADING_MAX_W_RAD_S && error < 0.0f;
-                    if (!windup_high && !windup_low) {
-                        heading_integral_rad_s = clampf(
-                            heading_integral_rad_s + HEADING_KI_RAD_S_PER_DEG_S * error * CTRL_DT_S,
-                            -HEADING_I_LIMIT_RAD_S, HEADING_I_LIMIT_RAD_S);
-                    }
-                    w = candidate;
-                } else {
-                    w = 0.0f;
-                }
+                /* F1-F4 在 heading_control.c：可行 w 包络、按 w_lim 的条件积分、
+                 * 无速度授权清积分、只在新 IMU 帧按时间戳 dt 更新。 */
+                w = heading_update(&heading_state, &heading_cfg, fresh, v, error,
+                                   imu.timestamp_ms);
             }
         }
 
@@ -1024,9 +1026,8 @@ static void motor_control_task(void *argument)
                 }
                 safety_state_cache = so.state;
                 heading_mode = HOST_MODE_DIRECT;
-                heading_integral_rad_s = 0.0f;
+                heading_state_reset(&heading_state);
                 heading_target_ccw_deg = 0.0f;
-                heading_last_error_deg = 0.0f;
                 heading_invalidate_velocity(now);
                 fresh = false;
                 v = 0.0f;
@@ -1073,6 +1074,8 @@ int motor_control_init(void)
         return ERR_STATE;
 
     reset_cause = watchdog_capture_reset_cause();
+    heading_config_defaults(&heading_cfg);
+    heading_state_reset(&heading_state);
     params_boot();
 
     rc = encoder_board_init();
@@ -1264,6 +1267,21 @@ int motor_control_handle_text(motor_text_cmd_t cmd_id, const char *args, size_t 
             const motor_cmd_t command = { .kind = MOTOR_CMD_DUMP };
             return submit_command(&command);
         }
+
+    case MOTOR_TEXT_HEADING: {
+        /* head:<kp>,<ki>,<wmax>  仅 RAM；范围保证不会把外环调成危险增益。 */
+        if (!parse_floats(args, len, v, 3u))
+            return ERR_INVAL;
+        if (!in_range(v[0], 0.0f, 0.10f) ||
+            !in_range(v[1], 0.0f, 0.05f) ||
+            !in_range(v[2], 0.05f, HEADING_W_MAX_DEFAULT_RAD_S))
+            return ERR_INVAL;
+        motor_cmd_t command = { .kind = MOTOR_CMD_HEADING_TUNE };
+        command.u.tune.value[0] = v[0];
+        command.u.tune.value[1] = v[1];
+        command.u.tune.value[2] = v[2];
+        return submit_command(&command);
+    }
 
     default:
         return ERR_INVAL;

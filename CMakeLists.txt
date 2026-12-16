@@ -52,6 +52,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/App/log/app_log.c
     Core/App/log/comm.c
     Core/App/log/host_protocol.c
+    Core/App/motor_control/heading_control.c
     Core/App/motor_control/motor_control.c
     Core/App/uart_icm42688/uart_icm42688.c
 Core/App/n10_lidar/n10_protocol.c

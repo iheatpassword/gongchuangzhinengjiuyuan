@@ -1,4 +1,4 @@
-﻿# Build and run the pure-C host unit tests (N10 protocol + N10 safety core).
+# Build and run the pure-C host unit tests (N10 protocol + N10 safety core + heading outer loop).
 # Requires MSVC (Visual Studio 2022/2026 Build Tools) on this Windows machine.
 # Usage:  powershell -NoProfile -ExecutionPolicy Bypass -File tools\host\run_c_tests.ps1
 $ErrorActionPreference = 'Stop'
@@ -15,13 +15,14 @@ $candidates = @(
 $vcvars = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $vcvars) { throw 'vcvars64.bat not found; install MSVC Build Tools or edit this script.' }
 
-$src = Join-Path $root 'Core\App\n10_lidar'
 $suites = @(
-    @{ Name = 'test_n10_protocol'; Sources = @('n10_protocol.c', 'tests\test_n10_protocol.c') },
-    @{ Name = 'test_n10_safety';   Sources = @('n10_safety.c', 'n10_protocol.c', 'tests\test_n10_safety.c') }
+    @{ Name = 'test_n10_protocol';    Src = 'Core\App\n10_lidar';      Sources = @('n10_protocol.c', 'tests\test_n10_protocol.c') },
+    @{ Name = 'test_n10_safety';      Src = 'Core\App\n10_lidar';      Sources = @('n10_safety.c', 'n10_protocol.c', 'tests\test_n10_safety.c') },
+    @{ Name = 'test_heading_control'; Src = 'Core\App\motor_control';  Sources = @('heading_control.c', 'tests\test_heading_control.c') }
 )
 $failed = 0
 foreach ($suite in $suites) {
+    $src = Join-Path $root $suite.Src
     $exe = Join-Path $out ($suite.Name + '.exe')
     $srcs = ($suite.Sources | ForEach-Object { '"' + (Join-Path $src $_) + '"' }) -join ' '
     $cmd = 'call "' + $vcvars + '" >nul && cl /nologo /utf-8 /W4 /WX /std:c11 /I"' + $src + '" /Fe:"' + $exe + '" /Fo:"' + $out + '\\" ' + $srcs
