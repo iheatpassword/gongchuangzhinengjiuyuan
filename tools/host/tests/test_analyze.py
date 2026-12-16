@@ -95,6 +95,37 @@ class AnalyzeTests(unittest.TestCase):
             make_row(j / 50, j, 40.0, 160, "on") for j in range(1, 30)
         ]))
 
+    def test_encoder_motion_summary_uses_trapezoid_and_reports_units(self) -> None:
+        rows = [make_row(j / 50, j, 60.0, 120, "on") for j in range(51)]
+        for i, r in enumerate(rows):
+            r["yaw_deg"] = str(350.0 if i < 25 else 10.0)  # crosses 0/360 boundary
+        result = analyze(rows, steady_window_s=0.2)
+        k = result["kinematics"]
+        self.assertAlmostEqual(k["wheel_diameter_m"], 0.047)
+        self.assertAlmostEqual(k["encoder_distance_left_mm"], 147.6549, places=3)
+        self.assertAlmostEqual(k["encoder_distance_right_mm"], 147.6549, places=3)
+        self.assertAlmostEqual(k["encoder_distance_left_minus_right_mm"], 0.0, places=6)
+        # Unwrap 350 -> 10 as +20 degrees, not as -340.
+        self.assertAlmostEqual(k["yaw_change_on_deg"], 20.0, places=3)
+
+    def test_wch_delayed_delivery_uses_firmware_cmd_and_uptime_not_host_phase(self) -> None:
+        # Simulate telemetry delivered in a burst after the host already moved its
+        # local phase label to "post": firmware cmd/uptime must still define on.
+        rows = []
+        for j in range(1, 41):
+            r = make_row(j / 50, j, 40.0, 160, "post")
+            r["command_v_mm_s"] = "0"  # host says no command now
+            if 10 <= j <= 35:
+                r["cmd_v_mm_s"] = "100"  # firmware actually applied it here
+            r["host_time_s"] = "4.2"  # all arrived late in one burst
+            rows.append(r)
+        result = analyze(rows, steady_window_s=0.2)
+        self.assertEqual(result["active_samples"], 26)
+        self.assertEqual(result["active_duration_ms"], 500)
+        self.assertEqual(result["command_start_uptime_ms"], 200)
+        self.assertAlmostEqual(result["left"]["steady_mean_rpm"], 40.0, places=4)
+        self.assertEqual(result["left"]["steady_error_rpm"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

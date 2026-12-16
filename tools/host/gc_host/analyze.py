@@ -17,6 +17,8 @@ from pathlib import Path
 import statistics
 from typing import Any, Iterable
 
+WHEEL_D_M = 0.047  # nominal effective track rolling diameter used by firmware
+
 
 def _num(row: dict[str, str], key: str) -> float:
     return float(row[key])
@@ -48,50 +50,64 @@ def _integrity(rows: list[dict[str, str]]) -> dict[str, Any]:
     }
 
 
+def _active_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Firmware-observed actuation window.
+
+    WCH may deliver UART frames in bursts after a host stall, so the host-side
+    `phase` label can be late/wrong. The effective cmd_v/cmd_w fields and
+    uptime_ms stamped by the motor task are the authoritative timing source.
+    """
+    return [
+        r for r in rows
+        if int(float(r["cmd_v_mm_s"])) != 0 or int(float(r["cmd_w_mrad_s"])) != 0
+    ]
+
+
 def _wheel_metrics(
     rows: list[dict[str, str]],
     wheel: str,
-    t0: float,
+    t0_ms: int,
     steady_window_s: float,
     band_fraction: float,
     band_floor_rpm: float,
 ) -> dict[str, Any]:
     key = "meas_rpm_" + wheel
     duty_key = "duty_" + wheel
-    on = [r for r in rows if r.get("phase") == "on"]
+    on = _active_rows(rows)
     target_signed = _num(on[-1], "target_rpm_" + wheel)
     if target_signed == 0:
         raise ValueError(f"on phase has zero target for {wheel}")
     sign = 1.0 if target_signed > 0 else -1.0
     target = abs(target_signed)
-    vals = [(r, _num(r, key)) for r in on]
-    peak = max(sign * v for _, v in vals)
+    vals = [(r, _num(r, key), int(r["uptime_ms"])) for r in on]
+    peak = max(sign * v for _, v, _ in vals)
     overshoot = max(0.0, peak - target)
 
     def first_reach(frac: float) -> float | None:
-        for r, v in vals:
+        for r, v, u in vals:
             if sign * v >= frac * target:
-                return _num(r, "host_time_s") - t0
+                return u - t0_ms
         return None
 
     t10 = first_reach(0.1)
     t90 = first_reach(0.9)
-    end_t = _num(on[-1], "host_time_s")
-    steady = [v for r, v in vals if _num(r, "host_time_s") >= end_t - steady_window_s]
-    duties = [int(float(r[duty_key])) for r in on if _num(r, "host_time_s") >= end_t - steady_window_s]
+    end_t = int(on[-1]["uptime_ms"])
+    window_ms = int(round(steady_window_s * 1000.0))
+    steady = [v for r, v, u in vals if u >= end_t - window_ms]
+    duties = [int(float(r[duty_key])) for r in on if int(r["uptime_ms"]) >= end_t - window_ms]
     tolerance = max(target * band_fraction, band_floor_rpm)
-    outside = [(r, v) for r, v in vals if abs(abs(v) - target) > tolerance]
+    outside = [(r, v, u) for r, v, u in vals if abs(abs(v) - target) > tolerance]
     settling_ms: float | None = None
     if not outside:
         settling_ms = 0.0
-    elif _num(outside[-1][0], "host_time_s") < end_t:
-        settling_ms = (_num(outside[-1][0], "host_time_s") - t0) * 1000.0
+    elif outside[-1][2] < end_t:
+        settling_ms = float(outside[-1][2] - t0_ms)
     return {
         "target_rpm": target_signed,
         "peak_abs_rpm": round(peak, 4),
         "overshoot_rpm": round(overshoot, 4),
         "overshoot_pct": round(overshoot / target * 100.0, 3),
-        "rise_10_90_ms": round((t90 - t10) * 1000.0, 2) if t10 is not None and t90 is not None else None,
+        "rise_10_90_ms": round(float(t90 - t10), 2) if t10 is not None and t90 is not None else None,
         "steady_mean_rpm": round(statistics.mean(steady), 4),
         "steady_std_rpm": round(statistics.pstdev(steady), 4),
         "steady_error_rpm": round(statistics.mean(steady) - target_signed, 4),
@@ -102,20 +118,21 @@ def _wheel_metrics(
     }
 
 
-def _heading_metrics(rows: list[dict[str, str]], t0: float, steady_window_s: float) -> dict[str, Any] | None:
+def _heading_metrics(rows: list[dict[str, str]], t0_ms: int, steady_window_s: float) -> dict[str, Any] | None:
     keys = {"mode", "yaw_target_cdeg", "yaw_error_cdeg", "yaw_cmd_mrad_s"}
     if not keys.issubset(rows[0].keys()):
         return None
-    on = [r for r in rows if r.get("phase") == "on"]
+    on = _active_rows(rows)
     modes = [int(float(r["mode"])) for r in on]
     if 1 not in modes:
         return None
     errors_deg = [float(r["yaw_error_cdeg"]) / 100.0 for r in on]
     cmd_mrad = [float(r["yaw_cmd_mrad_s"]) for r in on]
-    end_t = _num(on[-1], "host_time_s")
+    end_t = int(on[-1]["uptime_ms"])
+    window_ms = int(round(steady_window_s * 1000.0))
     steady = [
         e for r, e in zip(on, errors_deg)
-        if _num(r, "host_time_s") >= end_t - steady_window_s
+        if int(r["uptime_ms"]) >= end_t - window_ms
     ]
     return {
         "on_samples": len(on),
@@ -134,6 +151,53 @@ def _heading_metrics(rows: list[dict[str, str]], t0: float, steady_window_s: flo
     }
 
 
+def _motion_summary(rows: list[dict[str, str]]) -> dict[str, Any]:
+    """Encoder-only distance and observed yaw change (not true external pose)."""
+    ordered = sorted(rows, key=lambda r: int(r["uptime_ms"]))
+
+    def distance_mm(subset: list[dict[str, str]]) -> tuple[float, float]:
+        left = right = 0.0
+        for a, b in zip(subset, subset[1:]):
+            dt_s = (int(b["uptime_ms"]) - int(a["uptime_ms"])) / 1000.0
+            if dt_s <= 0:
+                continue
+            for side in ("left", "right"):
+                rpm = (float(a["meas_rpm_" + side]) + float(b["meas_rpm_" + side])) / 2.0
+                mm = rpm / 60.0 * math.pi * WHEEL_D_M * dt_s * 1000.0
+                if side == "left":
+                    left += mm
+                else:
+                    right += mm
+        return left, right
+
+    on = _active_rows(ordered)
+    all_l, all_r = distance_mm(ordered)
+    on_l, on_r = distance_mm(on) if len(on) > 1 else (0.0, 0.0)
+
+    def yaw_change(subset: list[dict[str, str]]) -> float:
+        if len(subset) < 2:
+            return 0.0
+        prev = float(subset[0]["yaw_deg"])
+        total = 0.0
+        for r in subset[1:]:
+            cur = float(r["yaw_deg"])
+            total += (cur - prev + 180.0) % 360.0 - 180.0
+            prev = cur
+        return total
+
+    return {
+        "wheel_diameter_m": WHEEL_D_M,
+        "encoder_distance_left_mm": round(all_l, 3),
+        "encoder_distance_right_mm": round(all_r, 3),
+        "encoder_distance_mean_mm": round((all_l + all_r) / 2.0, 3),
+        "encoder_distance_left_minus_right_mm": round(all_l - all_r, 3),
+        "on_encoder_distance_mean_mm": round((on_l + on_r) / 2.0, 3),
+        "yaw_change_total_deg": round(yaw_change(ordered), 4),
+        "yaw_change_on_deg": round(yaw_change(on), 4),
+        "note": "encoder-integrated distance includes coast; not true ground displacement (slip possible)",
+    }
+
+
 def analyze(rows: list[dict[str, str]], steady_window_s: float = 1.0,
             band_pct: float = 5.0, band_floor_rpm: float = 0.5) -> dict[str, Any]:
     if not rows:
@@ -147,25 +211,24 @@ def analyze(rows: list[dict[str, str]], steady_window_s: float = 1.0,
     missing = required.difference(rows[0].keys())
     if missing:
         raise ValueError(f"CSV missing columns: {sorted(missing)}")
-    on = [r for r in rows if r.get("phase") == "on"]
-    if not on:
-        raise ValueError("CSV has no 'on' phase rows")
-    active = [
-        r for r in on
-        if int(float(r["command_v_mm_s"])) != 0 or int(float(r["command_w_mrad_s"])) != 0
-    ]
+    active = _active_rows(rows)
     if not active:
-        raise ValueError("no nonzero command in on phase")
-    t0 = _num(active[0], "host_time_s")
+        raise ValueError("no nonzero effective cmd in telemetry")
+    t0_ms = int(active[0]["uptime_ms"])
+    t0_host = _num(active[0], "host_time_s")
     result = {
         "integrity": _integrity(rows),
-        "command_start_host_s": t0,
+        "command_start_host_s": t0_host,
+        "command_start_uptime_ms": t0_ms,
+        "active_samples": len(active),
+        "active_duration_ms": int(active[-1]["uptime_ms"]) - t0_ms,
         "command_v_mm_s": int(float(active[-1]["command_v_mm_s"])),
         "command_w_mrad_s": int(float(active[-1]["command_w_mrad_s"])),
-        "left": _wheel_metrics(rows, "left", t0, steady_window_s, band_pct / 100.0, band_floor_rpm),
-        "right": _wheel_metrics(rows, "right", t0, steady_window_s, band_pct / 100.0, band_floor_rpm),
+        "left": _wheel_metrics(rows, "left", t0_ms, steady_window_s, band_pct / 100.0, band_floor_rpm),
+        "right": _wheel_metrics(rows, "right", t0_ms, steady_window_s, band_pct / 100.0, band_floor_rpm),
+        "kinematics": _motion_summary(rows),
     }
-    heading = _heading_metrics(rows, t0, steady_window_s)
+    heading = _heading_metrics(rows, t0_ms, steady_window_s)
     if heading is not None:
         result["heading"] = heading
     return result
@@ -200,6 +263,13 @@ def _print_human(result: dict[str, Any]) -> None:
             f"range=[{heading['yaw_cmd_mrad_s_min']},{heading['yaw_cmd_mrad_s_max']}] "
             f"sat_samples={heading['yaw_cmd_saturated_samples']}"
         )
+    k = result["kinematics"]
+    print(
+        f"motion(encoder): total_distance_L/R={k['encoder_distance_left_mm']}/{k['encoder_distance_right_mm']}mm "
+        f"mean={k['encoder_distance_mean_mm']}mm L-R={k['encoder_distance_left_minus_right_mm']}mm "
+        f"on_distance_mean={k['on_encoder_distance_mean_mm']}mm "
+        f"yaw_change_total={k['yaw_change_total_deg']}° on={k['yaw_change_on_deg']}° (slip not observable)"
+    )
 
 
 def main(argv: Iterable[str] | None = None) -> int:
