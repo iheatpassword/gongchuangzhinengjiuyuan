@@ -192,6 +192,7 @@ static QueueHandle_t cmd_queue;
 static QueueHandle_t urgent_queue;
 static TaskHandle_t motor_task_handle;
 static vel_cmd_t cmd;   /* 控制任务私有的最新指令快照 */
+static bool cmd_received; /* 本次上电/解除后是否真的收到过上位机速度帧 */
 
 /* 以下状态全部由 motor 任务独占写；get_health() 在临界区里只读拷贝。 */
 static bool estop_latched;
@@ -494,6 +495,7 @@ static void apply_estop(TickType_t now)
     cmd.v_mps = 0.0f;
     cmd.w_rps = 0.0f;
     cmd.tick = now - (TickType_t)pdMS_TO_TICKS(CMD_TIMEOUT_MS + 1u);
+    cmd_received = false;
     wheel_force_stop(&wheel_l);
     wheel_force_stop(&wheel_r);
 
@@ -526,6 +528,7 @@ static void apply_clear(TickType_t now)
     cmd.v_mps = 0.0f;
     cmd.w_rps = 0.0f;
     cmd.tick = now - (TickType_t)pdMS_TO_TICKS(CMD_TIMEOUT_MS + 1u);
+    cmd_received = false;
     estop_latched = false;
     (void)app_log_text("estop", "CLEARED");
 }
@@ -569,8 +572,10 @@ static void process_motor_commands(TickType_t now)
         switch (command.kind) {
         case MOTOR_CMD_VELOCITY:
             /* 锁存期间不接收新速度；解除后也必须由上位机重新发送。 */
-            if (!estop_latched)
+            if (!estop_latched) {
                 cmd = command.u.vel;
+                cmd_received = true;
+            }
             break;
 
         case MOTOR_CMD_SERVO:
@@ -772,7 +777,7 @@ static void motor_control_task(void *argument)
         process_urgent_commands(now);
         process_motor_commands(now);
 
-        bool fresh = !estop_latched &&
+        bool fresh = !estop_latched && cmd_received &&
                      (now - cmd.tick) <= pdMS_TO_TICKS(CMD_TIMEOUT_MS);
         float v = fresh ? cmd.v_mps : 0.0f;
         float w = fresh ? cmd.w_rps : 0.0f;

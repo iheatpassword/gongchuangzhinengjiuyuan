@@ -102,6 +102,7 @@ A 批已去掉 `req/req_tick` 跨任务写法；所有写入都在 motor 任务�
 ## 6. 上行遥测与日志
 
 - **USART3 遥测 0x81**：默认 20 Hz，56 B payload，v1。完整字段/偏移/flags 与 Python 解码见 [tools/host/README.md](../../../tools/host/README.md#4-上行遥测-0x81板--pc)。它包含有效指令、实测速度、左右目标 rpm/占空比、yaw/有效年龄、急停、看门狗复位等；是后续调底盘的主观测数据。
+- `CMD_FRESH` 只在本次上电或解除急停后**确实收到过上位机速度帧**且未超过300 ms时置位；开机隐含的零目标、急停解除后的状态都不会把它置位。`target/meas/duty` 在超时/急停时均为0。
 - **USART1 文本**：`pid_l:`/`pid_r:` 50 Hz，5 个 float：`target_rpm, meas_rpm, trim, duty, count`；`imu:` 1 Hz，`yaw,pitch,roll`；另有 `param:*`、`servo:<deg>`、`estop:*`、`proto:ERR`（最多每秒一条，之后合并计数）。`app_log` 队列已从 8 扩到 16，最终台架 `log_stats.dropped=0`，但极端洪泛仍可能丢，`stat` 的 `log_stats`/`heap_stats` 可观测；调参精确记录请用遥测/CSV。
 - `stat` 新增 `imu_stats/log_stats/ctrl_stats/reset_cause/task_stack/heap_stats/proto_stats`；`ctrl_stats` 含 overrun 次数、最大迟到 ms、急停次数、遥测序号/失败数。字段顺序见顶层 README §5.4。
 

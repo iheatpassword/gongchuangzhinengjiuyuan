@@ -82,6 +82,7 @@ Desktop.ini
 __pycache__/
 *.py[cod]
 .venv/
+.deps/
 .pytest_cache/
 
 # ---------- 工具链 / 生成器本地状态 ----------

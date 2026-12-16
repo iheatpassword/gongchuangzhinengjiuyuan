@@ -1,10 +1,10 @@
-# 履带车 A 批上位机工具与协议（v1）
+# 履带车上位机工具与协议（A 批，v1）
 
 本目录是 PC 侧测试工具，不参与 STM32 构建。核心 `gc_host/protocol.py` 不依赖第三方库；只有真正打开串口时才需要 `pyserial`。
 
 > **串口别接错**：这些命令走 **USART3（PD8 TX / PD9 RX，115200 8N1，3.3 V TTL，共地）**。HORCO 探针的 COM30 是 **USART1**，只说话文本控制台/日志，不能运行本 CLI，也不是 0x01 控制口。
 >
-> **先架空履带、手边可切断电机动力**。软件急停与看门狗不是独立安全回路；带速急停与复位时的实际电机输出尚未在本工作区实车验收。
+> **先架空履带、手边可切断电机动力**。软件急停与看门狗不是独立安全回路；A 批已在架空带速下验证过急停/复位，见 `reports/有线探针验收与架空调参记录.md`；落地载重仍是下一道安全边界。
 
 ## 1. 安装与运行
 
@@ -18,6 +18,13 @@ python -m gc_host monitor --port COM7 --hz 20 --csv ..\..\reports\run.csv --dura
 # 持续给速度：50 Hz 发 0x01，持续 2 s；正常结束自动补发零速
 python -m gc_host drive --port COM7 --v 150 --w 0 --seconds 2 --rate 50
 
+# 阶跃实验：0.5s零速 → 2.5s 200mm/s → 1.5s零速；要求实时遥测，边发边录50Hz CSV
+python -m gc_host step --port COM7 --v 200 --w 0 --pre 0.5 --on 2.5 --post 1.5 --rate 50 --hz 50 --csv ..\..\reports\step.csv
+
+# 用 UART1 控制台读/改参数（不是 USART3）
+python -m gc_host console --port COM30 --cmd dump --wait 0.5
+python -m gc_host console --port COM30 --cmd "pid:0,3.5,18,0" --wait 0.4
+
 # 单独锁存急停（一帧即锁存；脚本发 3 帧冗余）
 python -m gc_host estop --port COM7
 
@@ -26,11 +33,12 @@ python -m gc_host clear --port COM7
 ```
 
 - 在 `tools/host` 下运行也可用 `$env:PYTHONPATH=(Get-Location).Path` 后再 `python -m gc_host ...`。
-- `drive` 启动先读约 60 ms 遥测；若看到 `ESTOP_LATCHED` 会拒绝运行（退出码 3），需先 `clear`。若没收到遥测，它会警告“状态未确认”，但仍尝试发速度帧，因此首次使用先 `monitor`。
+- **HORCO/Windows 可能重放旧缓存**：实测打开串口/`reset_input_buffer` 后仍有一批早先20Hz帧涌出，host时间挤在一起、uptime却相差几十秒。`_open_serial` 会清输入；`step`/`clear` 使用 `_wait_live_telemetry()`：要求连续帧的host间隔与uptime间隔相当、并匹配新设置的遥测频率，才认作当前状态，不会用旧缓存里的 `latched=0` 放行动作。`drive` 仍保留原60ms宽松预读（看到锁存会拒绝，无遥测则警告），正式调参请用 `step`。
 - `drive` **正常结束**补发 5 帧零速（走正常斜坡，不锁存）；**Ctrl-C 或串口中途写失败**会立即补发 `0x03` 急停并保持锁存（退出码 130），要显式 `clear` 后才会再次接受运动。串口彻底断了时，仍有固件的 300 ms 链路超时和外部断电兜底。
 - `monitor` 默认连续运行、3 s 无有效遥测退出码 2；`--every N` 降屏显频率但 CSV 写所有帧。CSV 每一行对应一个遥测快照、含 flags 原始整数值。
-- `estop` 是一发式，不读回执；用 `monitor` 或 `clear` 的遥测确认。`clear` 在超时后退出码 1，可能是仍锁存、仍测得在动（|rpm|≥5）、或遥测没回。
-- `--port` 是接到 USART3 的适配器口。本机验收时仅枚举到 COM30（USART1），所以 CLI 的实收路径以假串口自动化验证；真实 USART3 端到端在接入第二只 USB-TTL 后补测。
+- `step` 必须先收到实时遥测且未锁存才允许运动（无遥测退出2、锁存退出3）；正常结束发零速；异常/Ctrl-C发急停。`--hz` 默认50，CSV列增加 `host_time_s,phase,command_v_mm_s,command_w_mrad_s`；phase 为 `pre/on/post`。用于架空/落地调参的可重复实验。
+- `clear` 同样等实时遥测确认解锁，避免把旧缓存当回执。`estop` 是一发式，不读回执；用 `monitor` 或 `clear` 的遥测确认；`clear` 超时退出1（仍锁存/仍在动/遥测没回）。
+- `--port`：`monitor/drive/step/estop/clear` 是接到 USART3 的适配器口（当前 **COM19**）；只有 `console` 用 USART1（当前 **COM30**）。本机已用有线探针完成真实 USART3 端到端，见 §6.1。
 
 ## 2. 下行命令（PC → 板）
 
@@ -122,13 +130,13 @@ cd tools/host
 python -m unittest discover -s tests -v
 ```
 
-当前 15 项：旧文档示例帧仍逐字节一致、CRC、新帧、全字段遥测黄金向量、range 校验、粘包/拆包/坏 CRC/坏长度重同步、CLI 正常结束零速与中断发急停。串口实收需 pyserial + 实际 USART3 适配器；离线测试不需要硬件。
+当前 **16 项**：旧文档示例帧仍逐字节一致、CRC、新帧、全字段遥测黄金向量、range 校验、粘包/拆包/坏 CRC/坏长度重同步、CLI 正常结束零速与中断发急停、旧缓存突发拒绝/实时遥测接受门槛。串口实收需 pyserial + 实际 USART3 适配器；离线测试不需要硬件。
 
 新增二进制命令或遥测字段时：同步改 `Core/App/log/host_protocol.h`（C 真源）、`gc_host/protocol.py` 的布局/常量、两组测试和本表；如果修改遥测长度/版本，升级 `HOST_TELEMETRY_VERSION`，不要悄悄复用 v1。
 
 ## 6. 两只同型号 HORCO 探针：用 USB 序列号区分（不是 VID/PID）
 
-两只探针的 `VID:PID` 都是 `0xFAED:0x4873`，Windows 会把它们都显示为 `Horco CMSIS-DAP v2`；“新插入的是 COM13”只能说明这一次枚举结果，不能用 VID/PID 或 COM 号当永久身份。**USB 复合设备实例名是每只探针的稳定序列号**，Windows 的 COM 号可能随插到不同 USB 口而变。
+两只探针的 `VID:PID` 都是 `0xFAED:0x4873`，Windows 会把它们都显示为 `Horco CMSIS-DAP v2`；某一次枚举成 COM13/COM19/COM30 只说明本次结果，不能用 VID/PID 或 COM 号当永久身份。**USB 复合设备实例名是每只探针的稳定序列号**，Windows 的 COM 号可能随插到不同 USB 口而变。
 
 无需管理员权限和 pyserial，可运行只读枚举脚本（只读注册表/串口名，不打开串口、不碰 SWD）：
 
@@ -142,17 +150,17 @@ python -m unittest discover -s tests -v
 | 角色（用户接线） | COM 号 | 探针 USB 序列号 | USB 物理位置 |
 |---|---|---|---|
 | UART1 调试台 | COM30 | `1b207a35` | Port_#0003.Hub_#0001 |
-| UART3 上位机 | COM13 | `a8bdec14` | Port_#0003.Hub_#0003 |
+| UART3 上位机（有线模式） | **COM19** | **`a60fe966`** | Port_#0003.Hub_#0003 |
 
-- 给两只探针/线束贴“serial”标签。以后脚本找同名 serial 对应的 COM，不要硬编码 COM13/COM30；CLI 的 `--port` 仍填当前 COM 号。
+- 给两只探针/线束贴“serial”标签。以后脚本找同名 serial 对应的 COM，不要硬编码 COM13/COM19/COM30；CLI 的 `--port` 仍填当前 COM 号。用户曾把它叫 COM14，但当前系统实际枚举是 **COM19**。
 - 本脚本只识别 USB CDC（`MI_02` 串口接口）。两个探针 USB 接口、同一探针的 DAP 和 UART 都由各自唯一 serial 区分。
 - OpenOCD 同型号多探针时用序列号选 DAP：在 `init` 之前加 `-c "adapter serial <serial>"`（例如 `-c "adapter serial 1b207a35"`）。不指定 serial 时 OpenOCD 只会任意选一个。
 - 两路 UART、SWD **不要共线**：一个探针的 UART RX 接目标 TX、UART TX 接目标 RX，并共地；若两个探针的 SWD 同时接到同一颗 MCU 的 SWDIO/SWCLK，同时调试可能互抢总线。建议定一只做为唯一 SWD 调试器，另一只只用 UART。若必须换调试器，先断开/关掉另一只的 SWD。
 
-### 6.1 本次双探针并发结论（详见 `reports/双探针测试记录.md`）
+### 6.1 换有线后的真实验收结论
 
-- **可同时枚举、同时打开**两个 COM 口；并发读取 12 s 期间 COM30(UART1) 的 604 条 `pid_l`、604 条 `pid_r`、12 条 `imu` 全部收到，日志 `dropped=0`，控制/遥测计数连续，没有看到 COM13 的打开/写入/读取对 COM30 或控制环造成扰动。
-- **但 COM13 尚未链路连通**：独立读取 1.2 s、多种 DTR/RTS 设置、并发窗口均收到 **0 B**；从 COM13 发 `0x05 00` 想关遥测，COM30 `stat` 显示遥测序号仍按 20 Hz 上升，`uart3.rx_bytes=172/rx_errors=5/proto_stats=1` 在整个后续测试中完全不变。说明当前接线/设置下 COM13 的 UART 数据既没到 MCU USART3 RX，也没把 USART3 TX 送回来；**不能把这轮当作第二只探针 UART 已验证通过**。
-- SWD 只读：探针 `1b207a35`(COM30) 可识别 Cortex-M7 目标；`a8bdec14`(COM13) 能被选中但 `Error connecting DP: cannot read IDR`（该探针的 SWD 未接通/接线异常）。未同时使用两只探针的 SWD。
-- 优先检查：HORCO 的 RX/TX 是否按上表**交叉**接对、GND 是否共地、杜邦线/插座；可把已验证的 COM30 探针的 UART 临时接到 USART3 对照，或检查 COM13 探针对应的 UART 桥。接入正确后预期：COM13 每 50 ms 收到 62 B 帧（约 20 Hz），从 COM13 发 `0x05 14` 后 COM30 的 `uart3.rx_bytes` 增加 7、遥测序号保持 20 Hz。
-- 排线/测试前先架空履带，确认正常遥测后再运行本页 `monitor`/`drive`。本轮只读和配置遥测，没有发送非零速度。
+- 早先未通配置下的 COM13(serial `a8bdec14`) 读0B、发送不到MCU，记录保留在 `reports/双探针测试记录.md`；换有线模式后该实例不再枚举，新实例 **COM19(serial `a60fe966`)** 已全面通过，不要拿旧COM号排查当前。
+- **COM19 收**：1.6s 原始抓取2108B=34帧×62B，CRC/长度错误0，seq5436→5469，约50ms/帧20Hz，IMU_VALID有效；pyserial `monitor --hz 10`真实生效为100ms间隔，恢复20Hz为50ms。
+- **COM19 发 + COM30 并发**：COM19发0x05改频、0x03急停、0x04解除，COM19实收50Hz共160帧无缺口，COM30通过文本`stat`读到 `uart3.rx_bytes`增加、遥测seq推进；`estop:LATCHED/CLEARED`日志与遥测flags同步。6.2s内控制周期+620次、遥测seq+124次、tx_bytes+124×62B。COM30日志`dropped=0`、无新增协议错；**UART1/UART3两口同时双向工作已验证，无可见互扰**。
+- 架空带速：300mm/s时发0x03后17.5ms内首个遥测已经latched/cmd=0/duty=0，约138ms实测<5rpm；锁存期间注入的速度无效，clear不自动恢复。运行时IWDG复位后输出0，两轮实测约250ms内滑停（自由滑行，不是主动刹车）。细节见 `reports/有线探针验收与架空调参记录.md` 与顶层 README §7.3。
+- 新探针的 SWD 未作为本阶段必要验证；本阶段只把COM19用作UART3、COM30探针作为唯一OpenOCD调试器。不要同时用两只DAP调同一MCU。

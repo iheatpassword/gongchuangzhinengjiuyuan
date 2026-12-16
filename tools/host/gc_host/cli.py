@@ -37,7 +37,7 @@ def _open_serial(port: str, baud: int):
             "python -m pip install -r tools/host/requirements.txt"
         ) from exc
     try:
-        return serial.Serial(
+        device = serial.Serial(
             port=port,
             baudrate=baud,
             bytesize=8,
@@ -49,6 +49,15 @@ def _open_serial(port: str, baud: int):
             rtscts=False,
             dsrdtr=False,
         )
+        # HORCO/Windows may still have telemetry queued from an earlier
+        # session. Never judge latch state or timing from stale bytes.
+        reset_in = getattr(device, "reset_input_buffer", None)
+        if callable(reset_in):
+            reset_in()
+        reset_out = getattr(device, "reset_output_buffer", None)
+        if callable(reset_out):
+            reset_out()
+        return device
     except Exception as exc:  # serial.SerialException and OS errors
         raise SystemExit(f"cannot open {port}: {exc}") from exc
 
@@ -161,6 +170,36 @@ def _drain(port, parser: FrameParser, latest: Telemetry | None) -> Telemetry | N
     return latest
 
 
+def _wait_live_telemetry(port, parser: FrameParser, timeout: float, expected_hz: int) -> Telemetry | None:
+    """Wait for telemetry arriving now, not a stale burst queued by HORCO/Windows.
+
+    Buffered frames can arrive back-to-back after open/reset with host delta near
+    zero while uptime_ms advances. Require two successive frames whose observed
+    host spacing is comparable to their uptime spacing, and the new rate.
+    """
+    deadline = time.monotonic() + timeout
+    prev: Telemetry | None = None
+    prev_at = 0.0
+    while time.monotonic() < deadline:
+        now = time.monotonic()
+        live: Telemetry | None = None
+        for frame in _read_available(port, parser):
+            status = _telemetry_from_frame(frame)
+            if status is None:
+                continue
+            if status.telemetry_hz == expected_hz and prev is not None:
+                up_ms = status.uptime_ms - prev.uptime_ms
+                host_ms = (now - prev_at) * 1000.0
+                if 0 < up_ms <= 1000 and host_ms >= up_ms * 0.4 and host_ms <= max(up_ms * 5.0, 500.0):
+                    live = status
+            prev = status
+            prev_at = now
+        if live is not None:
+            return live
+        time.sleep(0.002)
+    return None
+
+
 def _cmd_drive(args) -> int:
     """Stream a velocity at a fixed rate. On Ctrl-C or write fault, send ESTOP."""
     if not -MAX_V_MM_S <= args.v <= MAX_V_MM_S:
@@ -228,6 +267,123 @@ def _cmd_drive(args) -> int:
     return 130 if interrupted else 0
 
 
+def _cmd_step(args) -> int:
+    """Zero -> target -> zero profile with synchronized telemetry CSV.
+
+    Unlike `drive`, this requires telemetry before allowing motion, and it
+    records every decoded telemetry frame with host time and phase label.
+    """
+    if not -MAX_V_MM_S <= args.v <= MAX_V_MM_S:
+        raise SystemExit(f"--v must be in -{MAX_V_MM_S}..{MAX_V_MM_S}")
+    if not -MAX_V_MRAD_S <= args.w <= MAX_V_MRAD_S:
+        raise SystemExit(f"--w must be in -{MAX_V_MRAD_S}..{MAX_V_MRAD_S}")
+    if min(args.pre, args.on, args.post) < 0 or args.on <= 0:
+        raise SystemExit("--pre/--post must be non-negative and --on positive")
+    if args.rate <= 0:
+        raise SystemExit("--rate must be positive")
+
+    port = _open_serial(args.port, args.baud)
+    parser = FrameParser()
+    csv_file = None
+    writer = None
+    latest: Telemetry | None = None
+    interrupted = False
+    telemetry_count = 0
+    frames_sent = 0
+    try:
+        port.write(set_telemetry_hz_frame(args.hz))
+        if args.csv:
+            csv_path = Path(args.csv)
+            csv_path.parent.mkdir(parents=True, exist_ok=True)
+            csv_file = csv_path.open("w", newline="", encoding="utf-8")
+            writer = csv.DictWriter(
+                csv_file,
+                fieldnames=["host_time_s", "phase", "command_v_mm_s", "command_w_mrad_s"]
+                + [f.name for f in fields(Telemetry)],
+            )
+            writer.writeheader()
+
+        # Wait for fresh telemetry before any nonzero command. A stale/latched
+        # state read is unsafe; refuse to move if we cannot obtain status.
+        latest = _wait_live_telemetry(port, parser, args.startup_timeout, args.hz)
+        if latest is None:
+            print("refusing to move: no live telemetry before startup timeout", file=sys.stderr)
+            return 2
+        if latest.estop_latched:
+            print("refusing to move: firmware E-stop is latched; send `clear` first", file=sys.stderr)
+            return 3
+
+        phases = [
+            ("pre", args.pre, 0, 0),
+            ("on", args.on, args.v, args.w),
+            ("post", args.post, 0, 0),
+        ]
+        total = args.pre + args.on + args.post
+        period = 1.0 / args.rate
+        start = time.monotonic()
+        next_send = start
+        phase_index = 0
+        phase_end = start + phases[0][1]
+        while True:
+            now = time.monotonic()
+            elapsed = now - start
+            if elapsed >= total:
+                break
+            while phase_index + 1 < len(phases) and now >= phase_end:
+                phase_index += 1
+                phase_end += phases[phase_index][1]
+                next_send = now  # send the new phase's command immediately
+            phase, _, v, w = phases[phase_index]
+            if now >= next_send:
+                port.write(velocity_frame(v, w))
+                frames_sent += 1
+                next_send += period
+                if next_send < now:
+                    next_send = now + period
+            for frame in _read_available(port, parser):
+                status = _telemetry_from_frame(frame)
+                if status is None:
+                    continue
+                latest = status
+                telemetry_count += 1
+                if writer is not None:
+                    row = {
+                        "host_time_s": f"{elapsed:.6f}",
+                        "phase": phase,
+                        "command_v_mm_s": v,
+                        "command_w_mrad_s": w,
+                    }
+                    row.update(status.as_dict())
+                    writer.writerow(row)
+            pause = min(0.002, max(0.0, next_send - time.monotonic()))
+            if pause > 0:
+                time.sleep(pause)
+    except KeyboardInterrupt:
+        interrupted = True
+    except Exception:
+        interrupted = True
+        raise
+    finally:
+        try:
+            if interrupted:
+                _write_all(port, [estop_frame()] * 3)
+                print("ESTOP sent after interrupted/failed step", file=sys.stderr)
+            else:
+                _write_all(port, [velocity_frame(0, 0)] * 3)
+        finally:
+            port.close()
+            if csv_file is not None:
+                csv_file.close()
+
+    if telemetry_count == 0:
+        print("no telemetry received during step; motion state unconfirmed", file=sys.stderr)
+        return 2
+    print(f"step v={args.v} mm/s w={args.w} mrad/s on={args.on}s sent={frames_sent} frames; telemetry={telemetry_count}")
+    if latest is not None:
+        print(_fmt_telemetry(latest))
+    return 130 if interrupted else 0
+
+
 def _cmd_estop(args) -> int:
     port = _open_serial(args.port, args.baud)
     try:
@@ -246,25 +402,38 @@ def _cmd_clear(args) -> int:
     try:
         port.write(set_telemetry_hz_frame(TELEMETRY_HZ_DEFAULT))
         port.write(clear_estop_frame())
-        deadline = time.monotonic() + args.timeout
-        last: Telemetry | None = None
-        while time.monotonic() < deadline:
-            frames = _read_available(port, parser)
-            for frame in frames:
-                status = _telemetry_from_frame(frame)
-                if status is not None:
-                    last = status
-            if last is not None and not last.estop_latched:
-                print(_fmt_telemetry(last))
-                print("E-stop cleared; no velocity has been sent")
-                return 0
-            time.sleep(0.005)
+        last = _wait_live_telemetry(port, parser, args.timeout, TELEMETRY_HZ_DEFAULT)
+        if last is not None and not last.estop_latched:
+            print(_fmt_telemetry(last))
+            print("E-stop cleared; no velocity has been sent")
+            return 0
         print("clear not confirmed (still latched, moving, or no telemetry)", file=sys.stderr)
         if last is not None:
             print(_fmt_telemetry(last), file=sys.stderr)
         return 1
     finally:
         port.close()
+
+
+def _cmd_console(args) -> int:
+    """Send one ASCII line to the USART1 debug console and print its response."""
+    if not args.cmd or any(c in args.cmd for c in "\r\n") or len(args.cmd.encode("ascii", "strict")) > 64:
+        raise SystemExit("--cmd must be one ASCII line of at most 64 bytes")
+    port = _open_serial(args.port, args.baud)
+    data = bytearray()
+    try:
+        port.write((args.cmd + "\n").encode("ascii"))
+        deadline = time.monotonic() + args.wait
+        while time.monotonic() < deadline:
+            chunk = port.read(4096)
+            if chunk:
+                data.extend(chunk)
+            time.sleep(0.005)
+    finally:
+        port.close()
+    text = data.decode("ascii", "replace")
+    print(text, end="" if text.endswith("\n") or not text else "\n")
+    return 0 if data else 1
 
 
 def _add_port(parser: argparse.ArgumentParser) -> None:
@@ -298,6 +467,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-latched", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(func=_cmd_drive)
 
+    p = sub.add_parser(
+        "step",
+        help="zero -> target -> zero profile; requires telemetry and can record CSV",
+    )
+    _add_port(p)
+    p.add_argument("--v", type=int, default=200, help="mm/s, +forward")
+    p.add_argument("--w", type=int, default=0, help="mrad/s, +counter-clockwise")
+    p.add_argument("--pre", type=float, default=0.5, help="zero-speed lead-in seconds")
+    p.add_argument("--on", type=float, default=3.0, help="target-command seconds")
+    p.add_argument("--post", type=float, default=2.0, help="zero-speed recovery seconds")
+    p.add_argument("--rate", type=float, default=50.0, help="velocity command frames per second")
+    p.add_argument("--hz", type=int, choices=range(1, 51), default=50, help="telemetry rate during test")
+    p.add_argument("--startup-timeout", type=float, default=1.5, help="seconds to wait for first telemetry")
+    p.add_argument("--csv", help="write synchronized telemetry samples to this CSV")
+    p.set_defaults(func=_cmd_step)
+
     p = sub.add_parser("estop", help="send latched software E-stop")
     _add_port(p)
     p.set_defaults(func=_cmd_estop)
@@ -306,6 +491,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_port(p)
     p.add_argument("--timeout", type=float, default=3.0)
     p.set_defaults(func=_cmd_clear)
+
+    p = sub.add_parser("console", help="send one text command to the USART1 debug console")
+    _add_port(p)
+    p.add_argument("--cmd", required=True, help="e.g. stat, dump, stop, clear, pid:0,3,12,0")
+    p.add_argument("--wait", type=float, default=0.6, help="seconds to collect logs/responses")
+    p.set_defaults(func=_cmd_console)
     return parser
 
 

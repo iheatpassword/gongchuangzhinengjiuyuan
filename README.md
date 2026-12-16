@@ -11,7 +11,7 @@ STM32H723VGT6 + FreeRTOS 履带小车固件。CubeMX 生成底层工程，手写
 
 | 项目 | 状态 |
 |---|---|
-| Debug 固件（A 批） | FLASH 114956 B / 1 MB（10.96%），DTCMRAM 34056 B / 128 KB（25.98%） |
+| Debug 固件（A 批 + 新鲜指令标志修复） | FLASH 115004 B / 1 MB（10.97%），DTCMRAM 34056 B / 128 KB（25.98%） |
 | 构建 | `cmake --preset Debug` + `cmake --build --preset Debug` |
 | 烧录 | CMSIS-DAP 探针 + OpenOCD（`program ... verify reset exit`） |
 | 调试串口 USART1 | ✅ 收发都验证过（VOFA+ FireWater 文本日志） |
@@ -19,8 +19,9 @@ STM32H723VGT6 + FreeRTOS 履带小车固件。CubeMX 生成底层工程，手写
 | 编码器 | ✅ 前进计数为正；静止时 3×60 s 只出现 1 次单点跳变（偶发噪声，未复现） |
 | IMU（汇电籽-601） | ✅ 平装，**yaw = 航向**，三轴方向都验证过，无需软件适配 |
 | 舵机 | ✅ 驱动正常（0/90/180 都动）；角度行程与方向未细测，暂不影响 |
-| 软件急停 / 看门狗 | ⚠️ A 批已实现并烧录：静止台架 `stop`/`clear` 通过，IWDG 超时复位并上报复位原因；**带速急停、带速复位后的输出仍需架空履带复核** |
-| 状态遥测 | ⚠️ A 批已实现：USART3 默认 20 Hz、56 B 遥测；固件统计显示实际发送无丢帧、上位机离线解码测试通过；COM30 是 USART1，调试也需把 USART3 接到独立 USB-TTL 做端到端复核 |
+| 软件急停 / 看门狗 | ✅ **架空带速实测**：300 mm/s 时下个遥测样本（17.5 ms 后）已见 latched/cmd=0/duty=0，约138 ms 实测转速降到<5 rpm，锁存期间注入新速度无效，clear 后不自动恢复；运行时 IWDG 复位后输出0并约250 ms自由滑停 |
+| 状态遥测 / 双探针 | ✅ 有线探针 COM19(UART3, USB serial `a60fe966`) 与 COM30(UART1, serial `1b207a35`) 50 Hz 遥测/控制台双向并发通过；pyserial 实收、0x05 改频、0x03/0x04 均实车验证 |
+| 底盘架空速度环 | ⚠️ 架空候选已写入实板 Flash：左右 `kp=3.5,ki=18,kd=0,ff=2.8,db=30`，100–500 mm/s 与反向/原地转台架数据良好；**落地负载尚未验证，源码默认值暂未改** |
 | 航向闭环 | ❌ 尚未实现（IMU 数据只读不参与控制） |
 | 运动原语 / 目标识别 | ❌ 尚未实现；下一步先把底盘跑稳，再接舵机抬框与识别 |
 
@@ -338,18 +339,46 @@ v,w ──差速运动学──▶ 左/右目标 rpm ──斜坡──▶ PID(�
 
 - `cmake --build --preset Debug` 通过；OpenOCD `program ... verify reset exit` 返回 `Verified OK`，复位后 `pid_l/pid_r`、`imu` 正常上行。
 - 新增诊断 `stat` 可用：静止时 `ctrl_stats` 显示 `overruns=0, ctrl_max_late_ms=0, telemetry_tx_drops=0, watchdog_enabled=1`，`task_stack` 为 motor/log/comm/icm 的剩余 word。IMU 实测约 100 Hz（≈5.5 s 校准完成后）。原日志队列深度 8 时，一次 `stat` 突发使 `log_stats` 捕获到 `dropped=2` 且末尾两行缺失；A 批把队列扩到 **16**，`stat` 增加 `heap_stats`，最终固件连续多轮 `stat`/`stop`/`clear`/`dump` 实测 `dropped=0`、`heap_stats=6872,6872`（堆当前/历史最小剩余字节），`task_stack` 约 `378,517,243,265`，`ctrl_stats` overrun/迟到/遥测失败均 0。
-- 连续发两次文本 `stop`：只出现一次 `estop:LATCHED`，`ctrl_stats` 的急停进入次数=1、`estop_latched=1`，两轮目标/实测/占空比仍为 0；发 `clear` 后 `estop:CLEARED`，再次 `stat` 为 `estop_latched=0`、进入次数仍=1，期间未发送任何非零速度，未发生自动运动。**带速急停尚未实测。**
+- 连续发两次文本 `stop`：只出现一次 `estop:LATCHED`，`ctrl_stats` 的急停进入次数=1、`estop_latched=1`，两轮目标/实测/占空比仍为 0；发 `clear` 后 `estop:CLEARED`，再次 `stat` 为 `estop_latched=0`、进入次数仍=1，期间未发送任何非零速度，未发生自动运动。带速急停与运行时复位后来在接入有线 UART3 后补测，见 §7.3。
 - 看门狗：OpenOCD 默认把 `DBGMCU_APB4FZ1` 的 IWDG1 调试冻结位置 1（读回 `0x000C0000`），因此直接暂停不会复位；IO 读出 IWDG1 `PR=4, RLR=0x3E7(999), SR=0, WINR=0xFFF`。在调试会话中清除 bit18（改为 `0x00080000`）后保持内核暂停 3300 ms，OpenOCD 报 `external reset detected`；重启后 `stat` 的 `reset_cause=0x04420000`（bit26 IWDG1RSTF=1）、`ctrl_stats` 控制周期数归零并重新计数、`watchdog_enabled=1`。**这证明 IWDG 超时确实触发 MCU 复位；没有证明运动中断电瞬间电机行为。**
-- 遥测发送：`stat` 中 USART3 的 `tx_bytes` 始终是 62 的整数倍（采样时可能有一帧还在发送中）、`tx_queued` 与遥测序号一致、`tx_dropped=0`、`ctrl_stats` 发送失败=0，默认 20 Hz。由于本机只枚举到 COM30（USART1），**未把 USART3 接到第二只 USB-TTL 做上位机实际收包**；协议库以黄金向量离线单测（15 项）通过。
-- 尚未做的危险/侵入测试：带速急停、看门狗复位时电机端电压/电流波形、故意触发栈溢出钩子、长时间满载日志压力。软件急停、IWDG 都不是独立安全回路，首次实行动作仍应架空履带、手边可断动力。
+- 遥测发送：`stat` 中 USART3 的 `tx_bytes` 始终是 62 的整数倍（采样时可能有一帧还在发送中）、`tx_queued` 与遥测序号一致、`tx_dropped=0`、`ctrl_stats` 发送失败=0，默认 20 Hz。初测时本机只枚举到 COM30(USART1)，当时未做无线/未通探针实收；有线 COM19 的实收后来在 §7.3 通过。
+- 尚未做的侵入测试：故意触发栈溢出钩子、长时间满载日志压力、电机端电压/电流波形实测。软件急停、IWDG 都不是独立安全回路，实行动作前仍需保持可断电条件。
 
-### 7.2 双 HORCO 探针识别与并发测试（2026-12-16 晚）
+### 7.2 双 HORCO 探针：序列号识别与初测历史（2026-12-16 晚，换有线前）
 
-- 两只探针同为 `VID_FAED/PID_4873`，用 **USB serial** 区分：当前 COM30(UART1)=`1b207a35`，COM13(UART3)=`a8bdec14`。断电重插后 COM 号可能变，运行 `tools\host\find_probes.ps1` 按 serial 找当前 COM；OpenOCD 用 `-c "adapter serial <serial>"` 选择，不能靠 COM 号或 VID/PID。
-- **同时打开 COM30/COM13 12 s**：COM30 收到 604 条 `pid_l` +604 条 `pid_r` +12 条 `imu`，日志 dropped=0；控制周期约100 Hz、遥测 seq 约20 Hz继续，无复位/新增错误。打开、写入、读取 COM13 未对 COM30/控制造成可见干扰。
-- **COM13 数据链路尚未连通**：单口只读 0 B（DTR/RTS 四种组合也是0）；经 COM13 发关闭/恢复遥测的合法帧后，COM30 `stat` 显示遥测 seq 仍按20 Hz递增，`uart3 rx_bytes=172/rx_errors=5/proto_stats=1` 在后续测试中保持不变。说明当前接线/设置下它的 UART 没到 H7 的 USART3；优先检查 RX/TX 交叉、共地、线序或探针 UART 桥。**所以双探针 UART 并行工作尚未验收通过，不是“已互相干扰”。**
-- SWD 只读：探针30(`1b207a35`)能识别目标；探针13(`a8bdec14`)按 serial 选中后读不到 DP IDR。没有同时驱动两套 SWD；若两只 SWD 同时接同一 MCU，不应当同时调试，推荐固定一只作唯一调试器、另一只只用 UART。
-- 详细记录、原始计数与排查步骤见 `reports/双探针测试记录.md`；枚举脚本与并发结论摘要见 `tools/host/README.md` §6。本轮未改固件、未发非零速度。
+- 两只探针同为 `VID_FAED/PID_4873`，稳定身份是 **USB serial**；COM 号随枚举变化，运行 `tools\host\find_probes.ps1` 按 serial 找当前 COM；OpenOCD 用 `-c "adapter serial <serial>"` 选择，不能靠 VID/PID/COM。
+- 换有线前，探针13(当时枚举 COM13, serial `a8bdec14`) 与 COM30 可同时打开、COM30 控制台 12 s 并发日志不丢，但探针13 UART 收到 0 B、发送也不到 MCU，且其 SWD 读不到目标。当时记录见 `reports/双探针测试记录.md`；**该结果只代表换线前，不是“已互扰”**。
+- 用户改接有线模式后，原先探针不再枚举；新在位探针 serial **`a60fe966` 枚举为 COM19**（不是用户口误的 COM14），UART 收发全部通过，见 §7.3。
+
+### 7.3 有线双探针验收、带速安全复验与架空速度环调参（2026-12-16 深夜）
+
+**双探针真实链路**
+
+- 当前只插入两只：COM30=`1b207a35`→UART1；COM19=`a60fe966`→UART3。COM19 只读 1.6 s 收 **2108 B=34×62 B**，FrameParser 校验 34/34，seq 5436→5469，帧间隔约 50 ms，CRC/长度/discarded=0，flags=0x0C（IMU_VALID+WATCHDOG），`telemetry_drops=0`。
+- pyserial 实收：`gc_host monitor --port COM19 --hz 10` 后测得帧间隔100 ms；`--hz 20` 恢复后50 ms；0x05 确实从 COM19 到达 MCU 并生效。`gc_host console --port COM30 --cmd stat/dump` 正常。
+- 双口并发3.2 s：COM30 发 `stat`/读日志，同时 COM19 50 Hz 遥测并写 `0x05 0x03(ESTOP)/0x04(CLEAR)`：实收160帧 seq6746→6905、无缺口、50 Hz；flags从0x0C→0x0D约0.9 s再回0x0C，日志分别有 `estop:LATCHED` 和 `estop:CLEARED`；COM30 的 `pid_l/pid_r`各160行、`imu`3行，日志 dropped=0、overrun/迟到/遥测失败=0。UART1 文本与 UART3 二进制同时双向无可见干扰。
+
+**带速安全（最终固件，架空，后续已保存候选参数）**
+
+- 300 mm/s 稳态后从 USART3 发 `0x03`：发送前遥测 `cmd=300,target=122rpm,duty≈379`；host发帧后 **17.5 ms** 的首个遥测已为 `flags=0x0D, estop_count=1, cmd=0,target=0,duty=0,duty±0`，实测仍117.3 rpm随后衰减；距离发帧约 **138 ms** 两轮实测<5 rpm。`overruns=0,max_late=0,tx_drops=0`，149个样本 seq无缺口。
+- 锁存期间故意再发两次 `v=150`：55个 latched 帧中 `cmd`始终0、`duty`始终0、未解锁；com30日志无异常。1.90 s发`0x04`，约19 ms后首个遥测已 `latched=0,estop_count仍1`，此后51帧 `cmd=0`、实测0、flags=0x0C，**未自动恢复速度**。
+- 运行时 IWDG：300 mm/s稳态中由探针30 OpenOCD 清调试冻结后暂停内核3300 ms → 报 `external reset detected`；重启后 `reset_cause=0x04420000` bit26=1，遥测 seq从0、uptime重新计、default20Hz、`flags=0x18`（RESET_WATCHDOG+WATCHDOG_ENABLED，**CMD_FRESH=false**）、cmd/target/duty全0，实测从约59 rpm滑行到250 ms内0。说明带速看门狗会复位并撤销驱动输出；但复位到再初始化期间为自由滑行，不是主动刹车，最终安全仍是断电。
+- 发现并修复一个遥测语义 bug：原 `fresh` 只看tick，开机300 ms内 cmd_received隐含0也被报告为CMD_FRESH；已加 `cmd_received`，复位/解除后必须真正收到上位机速度帧才置位。最终固件 115004 B（10.97%），烧录Verified OK，复位后实读 flags=0x08→0x0C、无CMD_FRESH。CLI `step` 使用“实时遥测门槛”：拒绝 USB/驱动缓存的旧突发帧，避免拿过期标志做启动判断。
+
+**架空速度环数据（100 Hz内环，50 Hz遥测，全部 seq无缺口/overrun=0/日志drop=0）**
+
+| 模式/速度 | 原始默认（kp3 ki12 ff3 db80） | 候选（kp3.5 ki18 kd0 ff2.8 db30） |
+|---|---|---|
+| +100 mm/s (41 rpm) | 超调左23.9%/右29.0%，峰值50.8/52.9 rpm，末1s均值40.3/40.34 | 超调左约1.4%/右约1.0%，峰值约41.57/41.42；均值40.52/40.54，std0.63/0.32；缓慢爬升，5%带边界因噪声偶有擦边 |
+| +200 mm/s (81 rpm) | 超调7.5%/9.3%，进入±5%约319/301 ms | 超调约1.5%/1.1%，进入±5%约199 ms（最终固件复测左299/右200ms，存在run-to-run波动）；末1s均值81.3/81.2，std0.53–0.69/0.32–0.44 |
+| +300 mm/s (122 rpm) | 超调0.7%/1.1%，±5%约140 ms | 超调约0.8–1.3%/0.4–0.5%，约200 ms；末1s均值约121.8/121.9 rpm，std0.55–0.68/0.35–0.43 |
+| +500 mm/s (203 rpm) | 未测（候选） | 超调1.0%/2.0%，±5%约200 ms，末1s均值203.36/203.29，std0.53/0.39，duty约617/607 |
+| -200 mm/s (-81 rpm) | 未测（候选） | 超调1.9%/1.1%，±5%约319/220 ms，均值-81.43/-81.32，std0.52/0.31，fault/饱和未出现 |
+| 原地 w=±1000 mrad/s | 未测（候选） | 目标L/R=-36/+36 rpm，稳态约-35.89/+35.92；反向右转对称。std0.29–0.55，方向正确；架空车体不转故yaw不变属预期 |
+
+- 未选中间方案 kp4.5/ki30（低速稳态振荡 std≈0.65，部分边界反复越界）与纯前馈候选（响应较慢）。最终候选是低超调、稳态误差<1 rpm、全测试速度段未见饱和/报错的折中，**只代表架空无载台架**。
+- `store:1` 返回 `param:SAVED`，并经 IWDG 复位后 `dump` 确认实板从 W25Q 自动加载 `param_l/r:3.5,18,0,2.8,30`。**源码默认常量仍为3/12/0/3/80未改，落地负载尚未验证**；若上地不启动/带载超调，应重新调参而非把候选当最终。
+- 复测数据 CSV/OCD日志都在 `reports/`（被git忽略）：`final_v200...csv`、`final_v300...csv`、`final_estop_under_speed.csv`、`final_wdg_reset_under_motion.csv`、`COM19遥测原始.bin`、`双探针双向验收_raw.txt`、`有线探针验收与架空调参记录.md`。
 
 ---
 
@@ -366,17 +395,16 @@ v,w ──差速运动学──▶ 左/右目标 rpm ──斜坡──▶ PID(�
 
 ## 9. 已知问题与后续待办
 
-**A 批完成后剩余（按对当前“先调好底盘”的影响排序）**
+**A 批后当前剩余（按对“先调好底盘”的影响排序）**
 
-1. **带速安全验收未做**：静止台架已验证 `stop/clear` 与 IWDG 复位，但还没在轮子转动时验证下个周期归零、以及复位期间的实际电机输出。上台前保持架空/可断动力。
-2. **没有航向闭环 / 运动原语**：IMU 现在进入遥测与 `stat`，但仍只读不参与控制；下一步先测 yaw 噪声、响应、打滑，再做航向保持、定距、定角。当前先手动/CLI 持续速度调底盘。
-3. **遥测缺第二只 USB-TTL 的实收验证**：固件侧已按 62 B/帧发送，接 USART3 后运行 `python -m gc_host monitor --port COMx` 确认；COM30 不能直接当上位机口。
-4. **软件急停边界**：它让两轮零占空比刹车并锁存，舵机保持当前位置，不切断电机/舵机供电，也不能防止控制任务之外的硬件故障；独立断电/硬件急停仍放在最终方案里。解除判定仅用两轮低通实测 <5 rpm。
-5. `app_log` 队列扩为深度 16、低优先级；最终 A 批台架测 `dropped=0`、堆仍余 6872 B，但极端日志洪泛仍可能满。现在有 `log_stats`/`heap_stats` 可观测，`proto:ERR` 已限速；主要调参数据应改看 USART3 二进制遥测/CSV，而不是依赖文本日志不丢。
-6. 看门狗复位后电机脚复位为输入态，是否经驱动板可靠滑行/停止取决于外部上下拉，需按 §7.1 的未测项实测；若不安全应调整硬件或禁用 IWDG。
-7. 栈溢出钩子已开启并会强制零输出+故障灯+等 IWDG 复位，但没做故意触发验证；`Error_Handler()` 无串口输出，仅点 LED3。
-8. 按键/LED 仍未作为用户功能使用（LED3 仅故障用）；舵机行程/方向未精确标定，`0x02` 现在由 motor 任务异步执行、锁存期间丢弃。
-9. `motor_board_init.c` 右轮注释仍写旧 `direction=0`；零占空比时现在除刹车方向外也会把 TIM CCR 清零。
+1. **落地负载验证未做（当前主阻塞）**：候选 `kp3.5/ki18/ff2.8/db30` 只验证了架空无载；已存实板 Flash，源码默认未改。下一步需在平整空地、有足够线长和断动力条件下做低速上地（建议先100→200→300 mm/s），确认能起步、左右轨迹一致、加载后超调/稳态；若不行按测得的编码器曲线重调。不要直接把架空候选当最终。
+2. **没有航向闭环 / 运动原语**：遥测/文本日志中 yaw 已实收，但仍只读不参与控制；下一步标定 yaw 噪声/漂移/尺度、做航向保持、定距/定角。原地架空转车轮时yaw不变化是物理预期；真正的转向响应需落地或手转车体测试。
+3. **新探针 SWD 未验证，双 SWD 禁止同时用**：有线 COM19(`a60fe966`) 与 COM30(`1b207a35`) 已同时双向UART验证；调试目前仍仅用探针30。若两只DAP都接同一MCU，不应同时调试；需要时先断开另一只的SWD再单独只读确认。
+4. **软件急停边界**：它让两轮零占空比刹车并锁存（架空带速实测约17.5 ms内首个遥测归零、138 ms转速<5rpm），舵机保持当前位置，不切断电机/舵机供电，不能防止控制任务之外的硬件故障；消除判定仅用两轮低通实测<5rpm。独立断电/硬件急停仍需最终方案保留。
+5. **IWDG复位是释放输出自由滑停**：带速实测约250ms（架空）才归零，不是主动刹车或断电；坡道/载重行为需评估。它是控制任务卡死兜底，不代替硬件安全回路。
+6. `app_log` 队列扩为深度16、低优先级；实测 dropped=0、heap 6872B，但极端日志洪泛仍可能满；调参数据以 USART3 CSV 为准。`proto:ERR` 已限速。
+7. 栈溢出钩子已开启但未故意注入触发；`Error_Handler()`无串口输出仅LED3；按键/LED未作为用户功能。舵机行程/方向未精确标定，`0x02`异步执行且锁存期间丢弃——后续抬抛物线框前先标定。
+8. `motor_board_init.c` 右轮注释仍旧；零占空比现在先清CCR再刹车。`CMD_FRESH`开机假置位已修复，复位/解除后仅真实收到上位机速度才置位。
 
 ---
 
@@ -406,4 +434,5 @@ git push github main
 | `0adef10` | feat(diag)：硬件自检命令 `test:motor/servo/imu`（临时） |
 | `e06ca2e` | Revert 上一条：验证完已删除自检代码 |
 | `34035fb` | chore：忽略目录改为 `硬件/` |
-| 最新提交 | docs：交接 README（本条） |
+| `2d96dd9` | docs：交接 README |
+| `6613164` | feat(control)：A 批锁存急停、遥测诊断、看门狗与上位机工具 |
