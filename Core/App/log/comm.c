@@ -83,6 +83,8 @@ enum {
     COMM_PKT_ESTOP = HOST_CMD_ESTOP,
     COMM_PKT_CLEAR_ESTOP = HOST_CMD_CLEAR_ESTOP,
     COMM_PKT_TELEMETRY_CFG = HOST_CMD_TELEMETRY_CFG,
+    COMM_PKT_YAW_HOLD = HOST_CMD_YAW_HOLD,
+    COMM_PKT_YAW_RELEASE = HOST_CMD_YAW_RELEASE,
     COMM_PKT_UNKNOWN = HOST_CMD_ERROR,
 };
 
@@ -168,6 +170,14 @@ static void handle_packet(uint8_t cmd, const uint8_t *payload, uint32_t len)
 
     case COMM_PKT_TELEMETRY_CFG:
         handled = (motor_control_handle_telemetry_config(payload, len) == ERR_OK);
+        break;
+
+    case COMM_PKT_YAW_HOLD:
+        handled = (motor_control_handle_yaw_hold(payload, len) == ERR_OK);
+        break;
+
+    case COMM_PKT_YAW_RELEASE:
+        handled = (len == 0u && motor_control_handle_yaw_release() == ERR_OK);
         break;
 
     default:
@@ -271,7 +281,7 @@ static int comm_handle_help(const char *args, size_t len)
     app_log_text("help", "stat imu cal dump help stop clear");
     app_log_text("help", "pid:<0|1>,<kp>,<ki>,<kd> ff:<0|1>,<kff>,<db>");
     app_log_text("help", "store:<0 load|1 save|2 default>");
-    app_log_text("help", "bin:01=vel 02=servo 03=estop 04=clear 05=telem_hz");
+    app_log_text("help", "bin:01=vel 02=servo 03=estop 04=clear 05=hz 06=yawhold 07=yawrel");
     app_log_text("help", "text: USART1   bin+telem: USART3");
     return ERR_OK;
 }

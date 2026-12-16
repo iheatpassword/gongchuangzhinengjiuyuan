@@ -22,6 +22,8 @@ from gc_host.protocol import (
     set_telemetry_hz_frame,
     telemetry_frame,
     velocity_frame,
+    yaw_hold_frame,
+    yaw_release_frame,
 )
 
 
@@ -56,6 +58,10 @@ class FrameEncodingTests(unittest.TestCase):
         self.assertEqual(set_telemetry_hz_frame(0).hex(" ").upper(), "AA 55 01 05 01 00 C3")
         self.assertEqual(estop_frame()[2:5], bytes((1, CMD_ESTOP, 0)))
         self.assertEqual(clear_estop_frame()[2:5], bytes((1, CMD_CLEAR_ESTOP, 0)))
+        self.assertEqual(yaw_hold_frame(0).hex(" ").upper(), "AA 55 01 06 02 00 00 C0")
+        self.assertEqual(yaw_hold_frame(9000).hex(" ").upper(), "AA 55 01 06 02 28 23 2F")
+        self.assertEqual(yaw_hold_frame(-9000).hex(" ").upper(), "AA 55 01 06 02 D8 DC C8")
+        self.assertEqual(yaw_release_frame().hex(" ").upper(), "AA 55 01 07 00 00")
 
     def test_crc_reference_vector(self) -> None:
         # Body = DEV CMD LEN for the E-stop frame above.
@@ -74,6 +80,10 @@ class FrameEncodingTests(unittest.TestCase):
             encode_frame(1, bytes(65))
         with self.assertRaises(ValueError):
             encode_frame(256)
+        with self.assertRaises(ValueError):
+            yaw_hold_frame(-18001)
+        with self.assertRaises(ValueError):
+            yaw_hold_frame(18001)
 
 
 class TelemetryTests(unittest.TestCase):
@@ -109,6 +119,9 @@ class TelemetryTests(unittest.TestCase):
         self.assertAlmostEqual(status.yaw_deg, 123.45, places=4)
         self.assertEqual(status.imu_age_ms, 42)
         self.assertEqual(status.telemetry_drops, 1)
+        self.assertEqual(status.yaw_target_cdeg, 0)
+        self.assertEqual(status.yaw_error_cdeg, 0)
+        self.assertEqual(status.yaw_cmd_mrad_s, 0)
 
     def test_roundtrip_and_negative_extremes(self) -> None:
         status = Telemetry(
@@ -153,6 +166,38 @@ class TelemetryTests(unittest.TestCase):
             decode_telemetry(bytes(57))
         payload = bytearray(GOLDEN_TELEMETRY_FRAME[5:-1])
         payload[0] = 2
+        with self.assertRaises(ProtocolError):
+            decode_telemetry(bytes(payload))
+
+    def test_v2_heading_telemetry_roundtrip(self) -> None:
+        status = Telemetry(
+            version=2, flags=TelemetryFlags.YAW_HOLD | TelemetryFlags.CMD_FRESH | TelemetryFlags.IMU_VALID,
+            mode=1, sequence=7, uptime_ms=1234, estop_count=0, ctrl_overruns=0,
+            ctrl_max_late_ms=1, telemetry_hz=50, cmd_v_mm_s=200, cmd_w_mrad_s=35,
+            meas_v_mm_s=190, meas_w_mrad_s=30, meas_rpm_left=80.5, meas_rpm_right=82.5,
+            target_rpm_left=80, target_rpm_right=82, duty_left=260, duty_right=265,
+            yaw_deg=12.34, imu_age_ms=6, telemetry_drops=0,
+            yaw_target_cdeg=9000, yaw_error_cdeg=-125, yaw_cmd_mrad_s=35, reserved=0,
+        )
+        frame = telemetry_frame(status)
+        self.assertEqual(len(frame), 70)
+        self.assertEqual(frame[4], 64)
+        self.assertEqual(frame[5], 2)
+        decoded = decode_telemetry(frame[5:-1])
+        self.assertEqual(decoded.mode, 1)
+        self.assertEqual(decoded.yaw_target_cdeg, 9000)
+        self.assertEqual(decoded.yaw_error_cdeg, -125)
+        self.assertEqual(decoded.yaw_cmd_mrad_s, 35)
+        self.assertTrue(decoded.flags & TelemetryFlags.YAW_HOLD)
+        self.assertFalse(decoded.flags & TelemetryFlags.YAW_FAULT)
+        self.assertEqual(decoded.version, 2)
+
+    def test_v2_bad_length_rejected(self) -> None:
+        payload = bytearray(64)
+        payload[0] = 2
+        with self.assertRaises(ProtocolError):
+            decode_telemetry(bytes(payload[:56]))
+        payload[0] = 3
         with self.assertRaises(ProtocolError):
             decode_telemetry(bytes(payload))
 

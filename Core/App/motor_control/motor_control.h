@@ -21,6 +21,13 @@
  *   stop                          锁存软件急停（等同二进制 0x03）
  *   clear                         解除急停（静止时才生效，等同 0x04）
  *
+ * B 批航向保持（USART3 0x06/0x07）：
+ *   0x06 int16 delta_cdeg：记录当前 yaw 为基准，期望相对车体逆时针转 delta_cdeg/100°。
+ *        使能后忽略 0x01 的 w，由 IMU yaw 外环输出 w；只在该速度帧新鲜时修正。
+ *        IMU 无效/年龄>250ms → 进入 YAW_FAULT、撤销旧速度并受控减速，0x01 被忽略。
+ *   0x07 退出航向保持回直接模式，清旧速度；必须重新发 0x01。
+ *   急停同样退回直接模式；遥测 mode=1保持/2故障，v2 带 target/error/w。
+ *
  * 急停是锁存的软件状态：进入后立即输出 0 目标/0 占空比，并丢弃速度与舵机
  * 运动命令；解除不会恢复旧速度。软件急停不是独立安全回路，不能代替断电。
  * 本模块只做轮速闭环，不含 IMU 航向融合。
@@ -61,6 +68,10 @@ int motor_control_handle_clear_estop(void);
 
 /* 通信层调用：0x05 遥测频率，payload[0]=Hz（0=关闭，最大 50）。 */
 int motor_control_handle_telemetry_config(const uint8_t *payload, uint32_t len);
+
+/* 通信层调用：0x06 航向保持（int16 相对CCW角度，单位0.01°）；0x07 退出航向保持。 */
+int motor_control_handle_yaw_hold(const uint8_t *payload, uint32_t len);
+int motor_control_handle_yaw_release(void);
 
 /* 通信层调用：文本调参命令。args 指向 ':' 之后的内容，不带换行。 */
 int motor_control_handle_text(motor_text_cmd_t cmd, const char *args, size_t len);

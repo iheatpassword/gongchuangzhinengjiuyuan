@@ -16,6 +16,8 @@ from .protocol import (
     set_telemetry_hz_frame,
     telemetry_frame,
     velocity_frame,
+    yaw_hold_frame,
+    yaw_release_frame,
 )
 
 __all__ = [
@@ -34,4 +36,6 @@ __all__ = [
     "set_telemetry_hz_frame",
     "telemetry_frame",
     "velocity_frame",
+    "yaw_hold_frame",
+    "yaw_release_frame",
 ]

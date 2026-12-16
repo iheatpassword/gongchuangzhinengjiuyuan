@@ -1,4 +1,4 @@
-"""Wire protocol for USART3, firmware telemetry version 1.
+"""Wire protocol for USART3, firmware telemetry v2 (decoder also accepts v1).
 
 This module is deliberately free of serial/OS dependencies so it can be tested
 offline. All multi-byte fields are little-endian; the checksum covers
@@ -21,11 +21,14 @@ CMD_SERVO: Final[int] = 0x02
 CMD_ESTOP: Final[int] = 0x03
 CMD_CLEAR_ESTOP: Final[int] = 0x04
 CMD_TELEMETRY_CFG: Final[int] = 0x05
+CMD_YAW_HOLD: Final[int] = 0x06
+CMD_YAW_RELEASE: Final[int] = 0x07
 CMD_TELEMETRY: Final[int] = 0x81
 CMD_ERROR: Final[int] = 0xFF
 
-TELEMETRY_VERSION: Final[int] = 1
-TELEMETRY_SIZE: Final[int] = 56
+TELEMETRY_VERSION: Final[int] = 2
+TELEMETRY_V1_SIZE: Final[int] = 56
+TELEMETRY_SIZE: Final[int] = 64
 TELEMETRY_HZ_DEFAULT: Final[int] = 20
 TELEMETRY_HZ_MAX: Final[int] = 50
 
@@ -34,6 +37,8 @@ MAX_V_MM_S: Final[int] = 1000
 MAX_V_MRAD_S: Final[int] = 3000
 
 MODE_DIRECT: Final[int] = 0
+MODE_YAW_HOLD: Final[int] = 1
+MODE_YAW_FAULT: Final[int] = 2
 
 # Layout (offsets in bytes):
 #  0 version u8          1 flags u16        3 mode u8
@@ -44,7 +49,11 @@ MODE_DIRECT: Final[int] = 0
 # 40 target_rpm_left i16 42 target_rpm_right i16
 # 44 duty_left i16      46 duty_right i16  48 yaw_deg f32
 # 52 imu_age_ms u16     54 telemetry_drops u16
-_TELEMETRY_STRUCT = struct.Struct("<BHBIIIIHHhhhhffhhhhfHH")
+# v2 tail (offsets 56..63): yaw_target_cdeg i16, yaw_error_cdeg i16,
+# yaw_cmd_mrad_s i16, reserved u16.
+_TELEMETRY_V1_STRUCT = struct.Struct("<BHBIIIIHHhhhhffhhhhfHH")
+assert _TELEMETRY_V1_STRUCT.size == TELEMETRY_V1_SIZE
+_TELEMETRY_STRUCT = struct.Struct("<BHBIIIIHHhhhhffhhhhfHHhhhH")
 assert _TELEMETRY_STRUCT.size == TELEMETRY_SIZE
 
 
@@ -60,6 +69,8 @@ class TelemetryFlags(IntFlag):
     RESET_WATCHDOG = 1 << 4
     LEFT_PID_ON = 1 << 5
     RIGHT_PID_ON = 1 << 6
+    YAW_HOLD = 1 << 7
+    YAW_FAULT = 1 << 8
 
 
 @dataclass(frozen=True)
@@ -93,6 +104,11 @@ class Telemetry:
     yaw_deg: float
     imu_age_ms: int
     telemetry_drops: int
+    # v2 新字段；为兼容 v1 旧日志，默认 0。
+    yaw_target_cdeg: int = 0
+    yaw_error_cdeg: int = 0
+    yaw_cmd_mrad_s: int = 0
+    reserved: int = 0
 
     @property
     def estop_latched(self) -> bool:
@@ -185,6 +201,18 @@ def set_telemetry_hz_frame(hz: int) -> bytes:
     return encode_frame(CMD_TELEMETRY_CFG, bytes((hz,)))
 
 
+def yaw_hold_frame(delta_ccw_cdeg: int) -> bytes:
+    """0x06: hold/enable relative heading. Positive delta = CCW/left, ±18000."""
+    if not isinstance(delta_ccw_cdeg, int) or not -18000 <= delta_ccw_cdeg <= 18000:
+        raise ValueError("delta_ccw_cdeg must be an integer in -18000..18000")
+    return encode_frame(CMD_YAW_HOLD, struct.pack("<h", delta_ccw_cdeg))
+
+
+def yaw_release_frame() -> bytes:
+    """0x07: return to direct velocity mode; old speed commands are discarded."""
+    return encode_frame(CMD_YAW_RELEASE)
+
+
 def telemetry_frame(status: Telemetry) -> bytes:
     """0x81: encode a Telemetry into one frame (mainly for tests/replay)."""
     values = (
@@ -210,19 +238,35 @@ def telemetry_frame(status: Telemetry) -> bytes:
         status.yaw_deg,
         status.imu_age_ms,
         status.telemetry_drops,
+        status.yaw_target_cdeg,
+        status.yaw_error_cdeg,
+        status.yaw_cmd_mrad_s,
+        status.reserved,
     )
-    return encode_frame(CMD_TELEMETRY, _TELEMETRY_STRUCT.pack(*values))
+    if status.version == 1:
+        return encode_frame(CMD_TELEMETRY, _TELEMETRY_V1_STRUCT.pack(*values[:22]))
+    if status.version == TELEMETRY_VERSION:
+        return encode_frame(CMD_TELEMETRY, _TELEMETRY_STRUCT.pack(*values))
+    raise ValueError(f"unsupported telemetry version {status.version}")
 
 
 def decode_telemetry(payload: bytes) -> Telemetry:
-    if len(payload) != TELEMETRY_SIZE:
+    if not payload:
         raise ProtocolError(
-            f"telemetry payload is {len(payload)} bytes, expected {TELEMETRY_SIZE}"
+            "empty telemetry payload"
         )
-    values = _TELEMETRY_STRUCT.unpack(payload)
-    if values[0] != TELEMETRY_VERSION:
-        raise ProtocolError(f"unsupported telemetry version {values[0]}")
-    values = list(values)
+    version = payload[0]
+    if version == 1:
+        if len(payload) != TELEMETRY_V1_SIZE:
+            raise ProtocolError(f"telemetry v1 payload is {len(payload)} bytes, expected {TELEMETRY_V1_SIZE}")
+        values = list(_TELEMETRY_V1_STRUCT.unpack(payload))
+        values.extend((0, 0, 0, 0))
+    elif version == TELEMETRY_VERSION:
+        if len(payload) != TELEMETRY_SIZE:
+            raise ProtocolError(f"telemetry v2 payload is {len(payload)} bytes, expected {TELEMETRY_SIZE}")
+        values = list(_TELEMETRY_STRUCT.unpack(payload))
+    else:
+        raise ProtocolError(f"unsupported telemetry version {version}")
     values[1] = TelemetryFlags(values[1])
     return Telemetry(*values)
 

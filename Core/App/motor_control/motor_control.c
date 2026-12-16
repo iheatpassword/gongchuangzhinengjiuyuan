@@ -95,6 +95,15 @@
 /* 遥测里的 IMU 有效门限；超过它即使驱动 valid 未及时清也判无效。 */
 #define TELEMETRY_IMU_MAX_AGE_MS 1000u
 
+/* 航向外环（B 批初始值，需按落地旋转试验再整定）。 */
+#define HEADING_IMU_MAX_AGE_MS 250u
+#define HEADING_KP_RAD_S_PER_DEG 0.020f
+#define HEADING_KI_RAD_S_PER_DEG_S 0.005f
+#define HEADING_I_LIMIT_RAD_S 0.25f
+#define HEADING_MAX_W_RAD_S 0.80f
+/* 601 yaw：车头左转(CCW)时 yaw 数值减小，因此 CCW 转角 = -(Δyaw)。 */
+#define HEADING_CCW_SIGN (-1.0f)
+
 /* 需要停车后才执行的 Flash 操作请求。 */
 enum {
     REQ_NONE = 0,
@@ -117,6 +126,8 @@ typedef enum {
     MOTOR_CMD_STORE,
     MOTOR_CMD_DUMP,
     MOTOR_CMD_TELEMETRY,
+    MOTOR_CMD_YAW_HOLD,
+    MOTOR_CMD_YAW_RELEASE,
 } motor_cmd_kind_t;
 
 typedef struct {
@@ -130,6 +141,7 @@ typedef struct {
         } tune;
         float store_value;
         uint8_t telemetry_hz;
+        int16_t yaw_delta_cdeg;
     } u;
 } motor_cmd_t;
 
@@ -209,6 +221,13 @@ static uint32_t overruns;
 static uint32_t ctrl_max_late_ticks;
 static uint32_t estop_entries;
 static uint32_t reset_cause;
+
+/* 航向保持状态：仅 motor 任务写；0=直接模式 1=航向保持 2=IMU故障。 */
+static uint8_t heading_mode;
+static float heading_ref_yaw_deg;      /* 使能瞬间的原始 yaw */
+static float heading_target_ccw_deg;   /* 相对基准期望的CCW转角逐度 */
+static float heading_integral_rad_s;
+static float heading_last_error_deg;
 
 /* ------------------------------------------------------------------ */
 /* 参数                                                                */
@@ -489,13 +508,84 @@ static int submit_command(const motor_cmd_t *command)
     return xQueueSend(cmd_queue, command, 0) == pdTRUE ? ERR_OK : ERR_TIMEOUT;
 }
 
-static void apply_estop(TickType_t now)
+static uint32_t ticks_to_ms(TickType_t ticks)
 {
-    /* 先让硬件输出归零，再做日志/计数。 */
+    return (uint32_t)(((uint64_t)ticks * 1000u) / (uint32_t)configTICK_RATE_HZ);
+}
+
+static float wrap_deg_180(float angle)
+{
+    while (angle > 180.0f)
+        angle -= 360.0f;
+    while (angle <= -180.0f)
+        angle += 360.0f;
+    return angle;
+}
+
+/* 航向环只接受最近250 ms内实际更新的601姿态。 */
+static bool heading_read_fresh_imu(TickType_t now, icm42688_data_t *imu)
+{
+    if (!imu || !icm42688_read(imu))
+        return false;
+    uint32_t age = (uint32_t)(ticks_to_ms(now) - imu->timestamp_ms);
+    return age <= HEADING_IMU_MAX_AGE_MS;
+}
+
+static void heading_invalidate_velocity(TickType_t now)
+{
     cmd.v_mps = 0.0f;
     cmd.w_rps = 0.0f;
     cmd.tick = now - (TickType_t)pdMS_TO_TICKS(CMD_TIMEOUT_MS + 1u);
     cmd_received = false;
+}
+
+static void heading_enter_fault(void)
+{
+    heading_mode = HOST_MODE_YAW_FAULT;
+    heading_integral_rad_s = 0.0f;
+    heading_target_ccw_deg = 0.0f;
+    heading_last_error_deg = 0.0f;
+}
+
+static void heading_apply_hold(TickType_t now, float delta_ccw_deg)
+{
+    icm42688_data_t imu;
+
+    if (!heading_read_fresh_imu(now, &imu)) {
+        heading_enter_fault();
+        heading_invalidate_velocity(now);
+        (void)app_log_text("yawhold", "FAULT_NO_IMU");
+        return;
+    }
+
+    heading_ref_yaw_deg = imu.yaw;
+    heading_target_ccw_deg = delta_ccw_deg;
+    heading_integral_rad_s = 0.0f;
+    heading_last_error_deg = 0.0f;
+    heading_mode = HOST_MODE_YAW_HOLD;
+    heading_invalidate_velocity(now);
+    const float log_values[2] = {delta_ccw_deg, imu.yaw};
+    (void)app_log_f32("yawhold", log_values, 2u);
+}
+
+static void heading_apply_release(TickType_t now)
+{
+    heading_mode = HOST_MODE_DIRECT;
+    heading_integral_rad_s = 0.0f;
+    heading_target_ccw_deg = 0.0f;
+    heading_last_error_deg = 0.0f;
+    heading_invalidate_velocity(now);
+    (void)app_log_text("yawhold", "RELEASED");
+}
+
+static void apply_estop(TickType_t now)
+{
+    /* 先让硬件输出归零，再做日志/计数。 */
+    heading_mode = HOST_MODE_DIRECT;
+    heading_integral_rad_s = 0.0f;
+    heading_target_ccw_deg = 0.0f;
+    heading_last_error_deg = 0.0f;
+    heading_invalidate_velocity(now);
     wheel_force_stop(&wheel_l);
     wheel_force_stop(&wheel_r);
 
@@ -525,10 +615,7 @@ static void apply_clear(TickType_t now)
      */
     while (xQueueReceive(cmd_queue, &discarded, 0) == pdTRUE) {
     }
-    cmd.v_mps = 0.0f;
-    cmd.w_rps = 0.0f;
-    cmd.tick = now - (TickType_t)pdMS_TO_TICKS(CMD_TIMEOUT_MS + 1u);
-    cmd_received = false;
+    heading_invalidate_velocity(now);
     estop_latched = false;
     (void)app_log_text("estop", "CLEARED");
 }
@@ -571,8 +658,8 @@ static void process_motor_commands(TickType_t now)
     while (xQueueReceive(cmd_queue, &command, 0) == pdTRUE) {
         switch (command.kind) {
         case MOTOR_CMD_VELOCITY:
-            /* 锁存期间不接收新速度；解除后也必须由上位机重新发送。 */
-            if (!estop_latched) {
+            /* 锁存/航向IMU故障期间不接收新速度；解除后必须重新发送。 */
+            if (!estop_latched && heading_mode != HOST_MODE_YAW_FAULT) {
                 cmd = command.u.vel;
                 cmd_received = true;
             }
@@ -609,6 +696,16 @@ static void process_motor_commands(TickType_t now)
         case MOTOR_CMD_TELEMETRY:
             telemetry_hz = command.u.telemetry_hz;
             telemetry_started = false;
+            break;
+
+        case MOTOR_CMD_YAW_HOLD:
+            if (!estop_latched)
+                heading_apply_hold(now, (float)command.u.yaw_delta_cdeg / 100.0f);
+            break;
+
+        case MOTOR_CMD_YAW_RELEASE:
+            if (!estop_latched)
+                heading_apply_release(now);
             break;
 
         default:
@@ -683,8 +780,7 @@ static void telemetry_service(TickType_t now, float v, float w, bool fresh)
 
     memset(&imu, 0, sizeof(imu));
     imu_valid = icm42688_read(&imu);
-    uint32_t uptime_ms = (uint32_t)(((uint64_t)now * 1000u) /
-                                    (uint32_t)configTICK_RATE_HZ);
+    uint32_t uptime_ms = ticks_to_ms(now);
 
     if (imu_valid) {
         uint32_t age = (uint32_t)(uptime_ms - imu.timestamp_ms);
@@ -708,12 +804,17 @@ static void telemetry_service(TickType_t now, float v, float w, bool fresh)
         flags |= HOST_FLAG_LEFT_PID_ON;
     if (wheel_r.pid_on)
         flags |= HOST_FLAG_RIGHT_PID_ON;
+    if (heading_mode == HOST_MODE_YAW_HOLD)
+        flags |= HOST_FLAG_YAW_HOLD;
+    else if (heading_mode == HOST_MODE_YAW_FAULT)
+        flags |= HOST_FLAG_YAW_FAULT;
 
     const float vl_mps = wheel_l.meas * PI_F * WHEEL_D_M / 60.0f;
     const float vr_mps = wheel_r.meas * PI_F * WHEEL_D_M / 60.0f;
     const host_telemetry_t status = {
+        .version = HOST_TELEMETRY_VERSION,
         .flags = flags,
-        .mode = HOST_MODE_DIRECT,
+        .mode = heading_mode,
         .sequence = telemetry_sequence,
         .uptime_ms = uptime_ms,
         .estop_count = estop_entries,
@@ -737,6 +838,12 @@ static void telemetry_service(TickType_t now, float v, float w, bool fresh)
         .telemetry_drops = (uint16_t)(telemetry_tx_drops > 0xFFFFu
                                           ? 0xFFFFu
                                           : telemetry_tx_drops),
+        .yaw_target_cdeg = clamp_i16(heading_target_ccw_deg * 100.0f),
+        .yaw_error_cdeg = clamp_i16(heading_last_error_deg * 100.0f),
+        .yaw_cmd_mrad_s = heading_mode == HOST_MODE_YAW_HOLD
+                              ? clamp_i16(w * 1000.0f)
+                              : 0,
+        .reserved = 0u,
     };
 
     size_t payload_len = host_telemetry_pack(payload, sizeof(payload), &status);
@@ -781,6 +888,41 @@ static void motor_control_task(void *argument)
                      (now - cmd.tick) <= pdMS_TO_TICKS(CMD_TIMEOUT_MS);
         float v = fresh ? cmd.v_mps : 0.0f;
         float w = fresh ? cmd.w_rps : 0.0f;
+
+        if (heading_mode == HOST_MODE_YAW_HOLD) {
+            icm42688_data_t imu;
+            if (!heading_read_fresh_imu(now, &imu)) {
+                heading_enter_fault();
+                heading_invalidate_velocity(now);
+                fresh = false;
+                v = 0.0f;
+                w = 0.0f;
+                (void)app_log_text("yawhold", "IMU_LOST");
+            } else {
+                const float turned_ccw = HEADING_CCW_SIGN *
+                    wrap_deg_180(imu.yaw - heading_ref_yaw_deg);
+                const float error = wrap_deg_180(heading_target_ccw_deg - turned_ccw);
+                heading_last_error_deg = error;
+
+                /* 只在实际驱动且上位机速度新鲜时修正；0速/断流不自行原地补转。 */
+                if (fresh && fabsf(v) > 0.0005f) {
+                    const float p = HEADING_KP_RAD_S_PER_DEG * error;
+                    const float unsat = p + heading_integral_rad_s;
+                    const float candidate = clampf(unsat, -HEADING_MAX_W_RAD_S,
+                                                   HEADING_MAX_W_RAD_S);
+                    const bool windup_high = unsat > HEADING_MAX_W_RAD_S && error > 0.0f;
+                    const bool windup_low = unsat < -HEADING_MAX_W_RAD_S && error < 0.0f;
+                    if (!windup_high && !windup_low) {
+                        heading_integral_rad_s = clampf(
+                            heading_integral_rad_s + HEADING_KI_RAD_S_PER_DEG_S * error * CTRL_DT_S,
+                            -HEADING_I_LIMIT_RAD_S, HEADING_I_LIMIT_RAD_S);
+                    }
+                    w = candidate;
+                } else {
+                    w = 0.0f;
+                }
+            }
+        }
 
         wheel_sample(&wheel_l);
         wheel_sample(&wheel_r);
@@ -922,6 +1064,26 @@ int motor_control_handle_telemetry_config(const uint8_t *payload, uint32_t len)
 
     motor_cmd_t command = { .kind = MOTOR_CMD_TELEMETRY };
     command.u.telemetry_hz = payload[0];
+    return submit_command(&command);
+}
+
+int motor_control_handle_yaw_hold(const uint8_t *payload, uint32_t len)
+{
+    if (!payload || len != 2u)
+        return ERR_INVAL;
+    int16_t delta_cdeg = (int16_t)((uint16_t)payload[0] |
+                                   ((uint16_t)payload[1] << 8));
+    if (delta_cdeg < -18000 || delta_cdeg > 18000)
+        return ERR_INVAL;
+
+    motor_cmd_t command = { .kind = MOTOR_CMD_YAW_HOLD };
+    command.u.yaw_delta_cdeg = delta_cdeg;
+    return submit_command(&command);
+}
+
+int motor_control_handle_yaw_release(void)
+{
+    const motor_cmd_t command = { .kind = MOTOR_CMD_YAW_RELEASE };
     return submit_command(&command);
 }
 

@@ -16,9 +16,11 @@
  *   0x03 软件急停   LEN=0   锁存；控制任务下个周期制动，直到显式解除
  *   0x04 解除急停   LEN=0   仅车辆静止时生效；不恢复旧速度
  *   0x05 遥测频率   LEN=1   uint8 hz，0=关闭，1..50 开启
+ *   0x06 航向保持   LEN=2   int16 delta_cedeg：相对开启瞬间的期望左转角（+逆时针/左），±18000
+ *   0x07 退出航向   LEN=0   回直接速度模式；清旧速度，必须重新发0x01
  *
  * 上行命令：
- *   0x81 周期遥测   LEN=56，布局见 host_telemetry_pack()
+ *   0x81 周期遥测   v2 LEN=64（仍兼容解析v1 LEN=56），布局见 host_telemetry_pack()
  *   0xFF 未知/非法命令应答，LEN=1，payload 为原命令码
  */
 
@@ -28,11 +30,14 @@
 #define HOST_CMD_ESTOP          0x03u
 #define HOST_CMD_CLEAR_ESTOP    0x04u
 #define HOST_CMD_TELEMETRY_CFG  0x05u
+#define HOST_CMD_YAW_HOLD       0x06u
+#define HOST_CMD_YAW_RELEASE    0x07u
 #define HOST_CMD_TELEMETRY      0x81u
 #define HOST_CMD_ERROR          0xFFu
 
-#define HOST_TELEMETRY_VERSION      1u
-#define HOST_TELEMETRY_PAYLOAD_SIZE 56u
+#define HOST_TELEMETRY_VERSION      2u
+#define HOST_TELEMETRY_PAYLOAD_SIZE 64u
+#define HOST_TELEMETRY_V1_SIZE      56u
 #define HOST_TELEMETRY_HZ_DEFAULT   20u
 #define HOST_TELEMETRY_HZ_MAX       50u
 
@@ -44,11 +49,16 @@
 #define HOST_FLAG_RESET_WATCHDOG    (1u << 4)
 #define HOST_FLAG_LEFT_PID_ON       (1u << 5)
 #define HOST_FLAG_RIGHT_PID_ON      (1u << 6)
+#define HOST_FLAG_YAW_HOLD          (1u << 7)
+#define HOST_FLAG_YAW_FAULT         (1u << 8)
 
-/* 当前只有直接速度模式；后续运动原语在此扩展。 */
+/* 遥测 mode 字段。 */
 #define HOST_MODE_DIRECT 0u
+#define HOST_MODE_YAW_HOLD 1u
+#define HOST_MODE_YAW_FAULT 2u
 
 typedef struct {
+    uint8_t version;      /* 写入快照的协议版本：1 或 2 */
     uint16_t flags;
     uint8_t mode;
     uint32_t sequence;
@@ -70,10 +80,15 @@ typedef struct {
     float yaw_deg;
     uint16_t imu_age_ms;
     uint16_t telemetry_drops;
+    /* v2 新增长度 8 字节：航向环观测。v1 发送时这 8 字节不存在。 */
+    int16_t yaw_target_cdeg; /* 相对开启yaw的期望CCW角，+左转，度*100 */
+    int16_t yaw_error_cdeg;  /* wrap到(-180,180]的CCW航向误差，度*100 */
+    int16_t yaw_cmd_mrad_s;  /* 航向外环输出（已限幅）；直接模式为0 */
+    uint16_t reserved;
 } host_telemetry_t;
 
 /*
- * 将快照编码为 56 字节小端 payload（不包含帧头、CMD、LEN、CRC）。
+ * 将快照按 t->version 编码为 v1 56 字节或 v2 64 字节小端 payload（不含帧/CRC）。
  * 返回写入字节数；容量不足或参数为空返回 0。纯 C，无 RTOS/硬件依赖。
  */
 size_t host_telemetry_pack(uint8_t *out, size_t capacity,

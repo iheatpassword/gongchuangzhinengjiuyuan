@@ -1,5 +1,6 @@
 #include "host_protocol.h"
 
+#include <stdbool.h>
 #include <string.h>
 
 static void put_u16(uint8_t *p, uint16_t v)
@@ -26,10 +27,13 @@ static void put_f32(uint8_t *p, float v)
 size_t host_telemetry_pack(uint8_t *out, size_t capacity,
                            const host_telemetry_t *t)
 {
-    if (!out || !t || capacity < HOST_TELEMETRY_PAYLOAD_SIZE)
+    const bool v2 = t && t->version == HOST_TELEMETRY_VERSION;
+    const size_t required = v2 ? HOST_TELEMETRY_PAYLOAD_SIZE : HOST_TELEMETRY_V1_SIZE;
+    if (!out || !t || t->version < 1u || t->version > HOST_TELEMETRY_VERSION ||
+        capacity < required)
         return 0u;
 
-    out[0] = HOST_TELEMETRY_VERSION;
+    out[0] = t->version;
     put_u16(&out[1], t->flags);
     out[3] = t->mode;
     put_u32(&out[4], t->sequence);
@@ -51,5 +55,11 @@ size_t host_telemetry_pack(uint8_t *out, size_t capacity,
     put_f32(&out[48], t->yaw_deg);
     put_u16(&out[52], t->imu_age_ms);
     put_u16(&out[54], t->telemetry_drops);
-    return HOST_TELEMETRY_PAYLOAD_SIZE;
+    if (v2) {
+        put_u16(&out[56], (uint16_t)t->yaw_target_cdeg);
+        put_u16(&out[58], (uint16_t)t->yaw_error_cdeg);
+        put_u16(&out[60], (uint16_t)t->yaw_cmd_mrad_s);
+        put_u16(&out[62], 0u);
+    }
+    return required;
 }

@@ -12,7 +12,7 @@ USART1（调试台，PA9/PA10）中断 ─ 256 B 环形缓冲 ─▶ comm 任务
 motor 任务 → host_protocol.c 编码 v1 遥测 → uart_write_async(USART3) → USART3 TX
 ```
 
-- **USART3**：115200 8N1，DEV=01，CRC-8/SMBUS。只收 `0x01` 速度、`0x02` 舵机、`0x03` 急停、`0x04` 解除、`0x05` 遥测频率；只发 `0x81` 遥测和 `0xFF` 错帧。完整字段、示例及 Python 工具见 [tools/host/README.md](../../../tools/host/README.md)；C 命令码/遥测编码在 [host_protocol.h](host_protocol.h)。
+- **USART3**：115200 8N1，DEV=01，CRC-8/SMBUS。只收 `0x01` 速度、`0x02` 舵机、`0x03` 急停、`0x04` 解除、`0x05` 遥测频率、`0x06/0x07` 航向保持/退出；只发 `0x81` 遥测（B1固件为v2 LEN64/线上70B，Python仍可解码旧v1）和 `0xFF` 错帧。完整字段、示例及 Python 工具见 [tools/host/README.md](../../../tools/host/README.md)；C 命令码/遥测编码在 [host_protocol.h](host_protocol.h)。
 - **USART1**：115200 8N1，只收 ASCII 文本行，只发文本回显/日志。命令表见 [motor_control README](../motor_control/README.md) 与顶层 README §5。
 - 所有共享业务状态归模块任务所有；comm 只做解析/校验/入队，不写参数、不碰电机。
 

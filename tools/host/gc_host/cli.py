@@ -92,13 +92,14 @@ def _read_available(port, parser: FrameParser) -> list[Frame]:
 def _fmt_telemetry(t: Telemetry) -> str:
     return (
         f"seq={t.sequence} t={t.uptime_ms / 1000.0:.3f}s "
-        f"flags=0x{int(t.flags):04X} estop={int(t.estop_latched)} "
+        f"flags=0x{int(t.flags):04X} mode={t.mode} estop={int(t.estop_latched)} "
         f"fresh={int(t.cmd_fresh)} imu={int(t.imu_valid)} "
         f"cmd=({t.cmd_v_mm_s},{t.cmd_w_mrad_s}) "
         f"meas_vw=({t.meas_v_mm_s},{t.meas_w_mrad_s}) "
         f"rpm=({t.meas_rpm_left:.1f},{t.meas_rpm_right:.1f}) "
         f"duty=({t.duty_left},{t.duty_right}) yaw={t.yaw_deg:.2f} "
-        f"imu_age={t.imu_age_ms} overruns={t.ctrl_overruns} "
+        f"imu_age={t.imu_age_ms} yaw_target={t.yaw_target_cdeg} "
+        f"yaw_err={t.yaw_error_cdeg} yaw_w={t.yaw_cmd_mrad_s} overruns={t.ctrl_overruns} "
         f"max_late={t.ctrl_max_late_ms}ms drops={t.telemetry_drops}"
     )
 
