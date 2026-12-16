@@ -167,7 +167,7 @@ cd tools/host
 python -m unittest discover -s tests -v
 ```
 
-当前 **38 项**：旧文档示例帧仍逐字节一致、CRC、新帧、全字段遥测黄金向量、range 校验、粘包/拆包/坏 CRC/坏长度重同步、CLI 正常结束零速与中断发急停、主机循环停顿>max-loop-gap时锁存急停不续跑、WCH成批缓存的频率握手/标记未确认超时、`gc_host.analyze` 的已知阶跃指标/缺失帧检测/未收敛不掩盖/航向误差汇总/编码器运动学积分/WCH延迟交付按固件cmd与uptime切分，B1 `0x06/0x07` 黄金帧与v2遥测/旧v1兼容解码；N10 安全层新增 v3 遥测往返/长度/旧版兼容、v3帧分片解析、安全未 READY 时 step/drive 拒动，以及 `gc_host.autotune` 的参数边界、停止包络/场地预算、评分指标、SimRobot 全流程（≥10轮、改善留出验证、回滚、保存失败回滚、锁存判无效）。串口实收需 pyserial + 实际 USART3 适配器；离线测试不需要硬件。
+当前 **43 项**：旧文档示例帧仍逐字节一致、CRC、新帧、全字段遥测黄金向量、range 校验、粘包/拆包/坏 CRC/坏长度重同步、CLI 正常结束零速与中断发急停、主机循环停顿>max-loop-gap时锁存急停不续跑、WCH成批缓存的频率握手/标记未确认超时、`gc_host.analyze` 的已知阶跃指标/缺失帧检测/未收敛不掩盖/航向误差汇总/编码器运动学积分/WCH延迟交付按固件cmd与uptime切分，B1 `0x06/0x07` 黄金帧与v2遥测/旧v1兼容解码；N10 安全层新增 v3 遥测往返/长度/旧版兼容、v3帧分片解析、安全未 READY 时 step/drive 拒动、`gc_host.autotune` 的参数边界/停止包络/场地预算/评分指标/SimRobot 全流程，以及 `gc_host.stopping` 的锁存到停稳计时/编码器位移/N10净距稳定性/自动恢复与残余PWM探测。串口实收需 pyserial + 实际 USART3 适配器；离线测试不需要硬件。
 
 `gc_host.analyze` **以固件遥测 `cmd_v_mm_s/cmd_w_mrad_s` 非零的样本作为实际驱动窗口，时间用固件 `uptime_ms`**，不依赖host侧`phase/host_time_s`（WCH可能主机卡顿几秒后批量交付旧时段遥测，host时间会把驱动中段误标为post）。除轮速指标外还输出 `kinematics`：编码器积分左右轮距离、差值、驱动窗口距离、yaw总变化与驱动窗口变化（打滑不可由编码器观测）。出现 mode=1时还会附加 `heading`：模式计数、目标、全段/稳态 yaw 误差均值与标准差、最大绝对误差、外环角速度输出均值/范围、饱和样本数。它只分析已记录 CSV，不在线闭环控制。零速保持实验（无任何非零命令）因无速度阶跃会报 `no nonzero effective cmd in telemetry`，请不要把该报错当控制故障。
 
@@ -223,6 +223,9 @@ python -m gc_host.safety_bench wait-risk --port COM18 --out reports\bench_risk_1
 python -m gc_host.safety_bench recover --port COM18 --out reports\bench_recover.csv --expect-latched --pulse-v 100 --pulse-seconds 0.5
 python -m gc_host.safety_bench nodata  --port COM18 --console COM30 --console-log reports\bench_nodata_console.txt --out reports\bench_nodata.csv
 
+# 离线核查一次RISK_LATCHED的停车证据（不碰硬件；用v3遥测的固件时间）
+python -m gc_host.stopping reports\bench_risk_100.csv
+
 # 只看不动的安全诊断（USART1 文本台 COM30）
 python -m gc_host console --port COM30 --cmd safe --wait 0.8        # safe_stats / safe_detail / safe_orient
 python -m gc_host console --port COM30 --cmd safe:scan --wait 0.6  # 12个30°格最小距离；用于安装角标定
@@ -242,6 +245,7 @@ python -m gc_host.autotune --confirm-field-clear --nominal-speed 150 --hold 1.0 
   之后仍继续发非零确认不会自动恢复；`recover` 发0x04后不自动恢复旧速度，可选再发全新速度脉冲；
   `nodata` 通过USART1发 `n10:stop` 使雷达减速/失覆盖，实测先触发 FAULT_LATCHED(COVERAGE)，
   `n10:start` 恢复点云后仍锁存，0x04 才解除且不自动恢复。
+- `stopping.py`：只离线读取`wait-risk`生成的v3 CSV，报告首次RISK锁存的状态/原因/距离/帧龄、从锁存观测到首次两轮|rpm|<5的固件时间、`safety_last_brake_ms`到该样本的时间、低通遥测积分得到的粗略编码器停车位移（窗口含锁存前最多一个样本）、N10前向距离下降与停车后净距。停车后N10净距仍大幅变化（span>10mm提示）通常说明障碍被移动或几何回波变化，不能把它当准确制动距离；这是证据整理工具，不是测距尺或安全认证，也不能代替真实地面制动测试。
 - `autotune.py`：只有 `safety_state==READY` 且未急停才允许发运动；所有试验 `w=0`、限速150 mm/s、
   行程/急停包络/车体半长/150mm边界保留必须放进1.5m×2.5m虚拟矩形；拒绝超出预算或里程回中残差>250mm 的试验；
   只调 `kp/ki/ff/deadband`（双轮一致，窄边界：kp1.5..6、ki6..30、ff2..4、db10..60），不能改安全阈值；
