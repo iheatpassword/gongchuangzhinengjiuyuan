@@ -102,6 +102,38 @@ def _wheel_metrics(
     }
 
 
+def _heading_metrics(rows: list[dict[str, str]], t0: float, steady_window_s: float) -> dict[str, Any] | None:
+    keys = {"mode", "yaw_target_cdeg", "yaw_error_cdeg", "yaw_cmd_mrad_s"}
+    if not keys.issubset(rows[0].keys()):
+        return None
+    on = [r for r in rows if r.get("phase") == "on"]
+    modes = [int(float(r["mode"])) for r in on]
+    if 1 not in modes:
+        return None
+    errors_deg = [float(r["yaw_error_cdeg"]) / 100.0 for r in on]
+    cmd_mrad = [float(r["yaw_cmd_mrad_s"]) for r in on]
+    end_t = _num(on[-1], "host_time_s")
+    steady = [
+        e for r, e in zip(on, errors_deg)
+        if _num(r, "host_time_s") >= end_t - steady_window_s
+    ]
+    return {
+        "on_samples": len(on),
+        "mode_counts": {str(m): modes.count(m) for m in sorted(set(modes))},
+        "yaw_target_cdeg_seen": sorted({int(float(r["yaw_target_cdeg"])) for r in on}),
+        "error_deg_mean_full": round(statistics.mean(errors_deg), 4),
+        "error_deg_std_full": round(statistics.pstdev(errors_deg), 4),
+        "error_deg_max_abs_full": round(max(abs(e) for e in errors_deg), 4),
+        "steady_error_deg_mean": round(statistics.mean(steady), 4),
+        "steady_error_deg_std": round(statistics.pstdev(steady), 4),
+        "yaw_cmd_mrad_s_mean": round(statistics.mean(cmd_mrad), 2),
+        "yaw_cmd_mrad_s_std": round(statistics.pstdev(cmd_mrad), 2),
+        "yaw_cmd_mrad_s_min": round(min(cmd_mrad), 2),
+        "yaw_cmd_mrad_s_max": round(max(cmd_mrad), 2),
+        "yaw_cmd_saturated_samples": sum(1 for c in cmd_mrad if abs(c) >= 799),
+    }
+
+
 def analyze(rows: list[dict[str, str]], steady_window_s: float = 1.0,
             band_pct: float = 5.0, band_floor_rpm: float = 0.5) -> dict[str, Any]:
     if not rows:
@@ -125,7 +157,7 @@ def analyze(rows: list[dict[str, str]], steady_window_s: float = 1.0,
     if not active:
         raise ValueError("no nonzero command in on phase")
     t0 = _num(active[0], "host_time_s")
-    return {
+    result = {
         "integrity": _integrity(rows),
         "command_start_host_s": t0,
         "command_v_mm_s": int(float(active[-1]["command_v_mm_s"])),
@@ -133,6 +165,10 @@ def analyze(rows: list[dict[str, str]], steady_window_s: float = 1.0,
         "left": _wheel_metrics(rows, "left", t0, steady_window_s, band_pct / 100.0, band_floor_rpm),
         "right": _wheel_metrics(rows, "right", t0, steady_window_s, band_pct / 100.0, band_floor_rpm),
     }
+    heading = _heading_metrics(rows, t0, steady_window_s)
+    if heading is not None:
+        result["heading"] = heading
+    return result
 
 
 def _print_human(result: dict[str, Any]) -> None:
@@ -152,6 +188,17 @@ def _print_human(result: dict[str, Any]) -> None:
             f"steady={m['steady_mean_rpm']}±{m['steady_std_rpm']}rpm "
             f"error={m['steady_error_rpm']}rpm duty={m['steady_mean_duty']} "
             f"settle({m['settle_band_pct']}%)={m['settle_ms']}ms"
+        )
+    heading = result.get("heading")
+    if heading:
+        print(
+            f"heading: modes={heading['mode_counts']} target_cdeg={heading['yaw_target_cdeg_seen']} "
+            f"err(full)={heading['error_deg_mean_full']}±{heading['error_deg_std_full']}° "
+            f"max|err|={heading['error_deg_max_abs_full']}° "
+            f"steady_err={heading['steady_error_deg_mean']}±{heading['steady_error_deg_std']}° "
+            f"yaw_cmd={heading['yaw_cmd_mrad_s_mean']}±{heading['yaw_cmd_mrad_s_std']}mrad/s "
+            f"range=[{heading['yaw_cmd_mrad_s_min']},{heading['yaw_cmd_mrad_s_max']}] "
+            f"sat_samples={heading['yaw_cmd_saturated_samples']}"
         )
 
 

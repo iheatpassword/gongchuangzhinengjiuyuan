@@ -68,6 +68,33 @@ class AnalyzeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             analyze([{"host_time_s": "0"}])
 
+    def test_heading_summary_when_mode1_present(self) -> None:
+        rows = []
+        for j in range(60):
+            r = make_row(j / 50, j, 40.0, 160, "on")
+            r.update({
+                "mode": "1",
+                "yaw_target_cdeg": "0",
+                "yaw_error_cdeg": "-200" if j < 30 else "-100",
+                "yaw_cmd_mrad_s": "0" if j < 30 else "-35",
+            })
+            rows.append(r)
+        result = analyze(rows, steady_window_s=0.5)
+        heading = result["heading"]
+        self.assertEqual(heading["mode_counts"], {"1": 60})
+        self.assertEqual(heading["yaw_target_cdeg_seen"], [0])
+        self.assertAlmostEqual(heading["error_deg_mean_full"], -1.5, places=4)
+        self.assertAlmostEqual(heading["error_deg_std_full"], 0.5, places=4)
+        self.assertAlmostEqual(heading["error_deg_max_abs_full"], 2.0, places=4)
+        self.assertAlmostEqual(heading["steady_error_deg_mean"], -1.0, places=4)
+        self.assertAlmostEqual(heading["steady_error_deg_std"], 0.0, places=4)
+        self.assertEqual(heading["yaw_cmd_mrad_s_mean"], -17.5)
+        self.assertEqual(heading["yaw_cmd_mrad_s_min"], -35.0)
+        self.assertEqual(heading["yaw_cmd_saturated_samples"], 0)
+        self.assertNotIn("heading", analyze([
+            make_row(j / 50, j, 40.0, 160, "on") for j in range(1, 30)
+        ]))
+
 
 if __name__ == "__main__":
     unittest.main()

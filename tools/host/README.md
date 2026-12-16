@@ -153,7 +153,9 @@ cd tools/host
 python -m unittest discover -s tests -v
 ```
 
-当前 **22 项**：旧文档示例帧仍逐字节一致、CRC、新帧、全字段遥测黄金向量、range 校验、粘包/拆包/坏 CRC/坏长度重同步、CLI 正常结束零速与中断发急停、WCH成批缓存的频率握手/标记未确认超时、`gc_host.analyze` 的已知阶跃指标/缺失帧检测/未收敛不掩盖，以及B1 `0x06/0x07` 黄金帧与v2遥测/旧v1兼容解码。串口实收需 pyserial + 实际 USART3 适配器；离线测试不需要硬件。
+当前 **23 项**：旧文档示例帧仍逐字节一致、CRC、新帧、全字段遥测黄金向量、range 校验、粘包/拆包/坏 CRC/坏长度重同步、CLI 正常结束零速与中断发急停、WCH成批缓存的频率握手/标记未确认超时、`gc_host.analyze` 的已知阶跃指标/缺失帧检测/未收敛不掩盖/航向误差汇总，以及B1 `0x06/0x07` 黄金帧与v2遥测/旧v1兼容解码。串口实收需 pyserial + 实际 USART3 适配器；离线测试不需要硬件。
+
+`gc_host.analyze` 在 `on`阶段出现 mode=1（航向保持）时还会附加 `heading` 汇总：模式计数、目标、全段/稳态 yaw 误差均值与标准差、最大绝对误差、外环角速度输出均值/范围、饱和样本数。它只分析已记录 CSV，不在线闭环控制。零速保持实验（无任何非零命令）因无“速度阶跃”会报 `no nonzero command in on phase`，请不要把该报错当控制故障。
 
 新增二进制命令或遥测字段时：同步改 `Core/App/log/host_protocol.h`（C 真源）、`gc_host/protocol.py` 的布局/常量、两组测试和本表；如果修改遥测长度/版本，升级 `HOST_TELEMETRY_VERSION`，不要悄悄复用 v1。
 
