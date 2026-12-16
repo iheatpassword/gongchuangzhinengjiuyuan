@@ -107,6 +107,7 @@ static void reset_tracking(n10_safety_t *s, uint32_t now_ms)
     s->gap_window_missing = 0u;
     s->pending_quality = false;
     s->parse_baseline_valid = false;
+    s->spin_active = false;
 }
 
 bool n10_safety_set_orientation(n10_safety_t *s, int16_t yaw_offset_cdeg,
@@ -186,6 +187,12 @@ void n10_safety_on_frame(n10_safety_t *s, const n10_frame_t *frame,
         if (angle_s < 0)
             continue;
 
+        /* 实测零距离只与弱强度(5..7)同时出现，是噪声；丢弃该点、保留该扇区
+         * 之前的观测与帧龄。强回波的 0 距离仍按最近障碍处理。 */
+        if (raw == 0u &&
+            frame->points[i].intensity <= N10_SAFETY_ZERO_NOISE_MAX_INTENSITY)
+            continue;
+
         int32_t angle_v = c->sensor_ccw
                               ? (int32_t)c->yaw_offset_cdeg + angle_s
                               : (int32_t)c->yaw_offset_cdeg - angle_s;
@@ -250,10 +257,38 @@ static uint16_t risk_check(n10_safety_t *s, const n10_safety_motion_t *m,
 
     const float vf_mm = fmaxf(0.0f, fmaxf(v_cmd, v_meas)) * 1000.0f;
     const float vr_mm = fmaxf(0.0f, fmaxf(-v_cmd, -v_meas)) * 1000.0f;
-    const float wmag = fmaxf(fabsf(w_cmd), fabsf(w_meas));
     const bool fwd = vf_mm > N10_SAFETY_V_EPS_MM_S;
     const bool rev = vr_mm > N10_SAFETY_V_EPS_MM_S;
-    const bool rot = !(wmag <= N10_SAFETY_W_EPS_RAD_S);
+    /*
+     * 旋转扫掠圆盘（车体中心为圆心）的触发条件：
+     *   - 指令确实要求旋转(|w_cmd|>门限，原地转或弧线都算，弧线按更保守的
+     *     整圈圆盘处理)；或
+     *   - 没有任何平移需求（指令/实测都≈0）但编码器实测仍在自转(|w_meas|)。
+     * 纯直线前进/后退(w_cmd=0)时，左右轮在起步瞬间的微小转速差会表现为
+     * w_meas 瞬时 >0.03rad/s；此时用平移走廊判断，不把车当成原地旋转，
+     * 否则架空台架上距离车体中心 43cm 的侧面物体也会造成误锁存
+     * （2026-12-17 实测到该误触发）。实测轮速差仍然参与前后走廊判断。
+     */
+    const bool rot_cmd = fabsf(w_cmd) > N10_SAFETY_W_EPS_RAD_S;
+    bool rot = false;
+    if (rot_cmd) {
+        s->spin_active = false;
+        rot = true;
+    } else {
+        const bool inplace = !fwd && !rev &&
+                             fabsf(w_meas) > N10_SAFETY_W_EPS_RAD_S;
+        if (!inplace) {
+            s->spin_active = false;
+        } else {
+            if (!s->spin_active) {
+                s->spin_active = true;
+                s->spin_since_ms = now_ms;
+            }
+            if ((uint32_t)(now_ms - s->spin_since_ms) >=
+                N10_SAFETY_SPIN_CONFIRM_MS)
+                rot = true;
+        }
+    }
 
     if (!fwd && !rev && !rot)
         return 0u;
@@ -410,6 +445,7 @@ void n10_safety_evaluate(n10_safety_t *s, uint32_t now_ms,
                 s->pending_quality = false;
                 s->gap_window_start_ms = now_ms;
                 s->gap_window_missing = 0u;
+                s->spin_active = false;
                 out->clear_accepted = true;
             } else {
                 out->clear_rejected = true;

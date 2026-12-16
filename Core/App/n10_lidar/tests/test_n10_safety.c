@@ -119,10 +119,24 @@ static n10_safety_config_t default_cfg(void)
     return c;
 }
 
+/* Synthetic frames below are generated in sensor coordinates equal to vehicle
+ * coordinates (0 deg = forward, CCW positive), so override the field-calibrated
+ * mounting orientation for the geometry unit tests. The compiled default itself
+ * is checked once in test_config_and_init(). */
+static void init_test(n10_safety_t *s, uint32_t now)
+{
+    n10_safety_config_t c = default_cfg();
+    c.yaw_offset_cdeg = 0;
+    c.sensor_ccw = 1u;
+    n10_safety_init(s, &c, now);
+}
+
 static void test_config_and_init(void)
 {
     n10_safety_config_t c = default_cfg();
     CHECK(n10_safety_config_valid(&c));
+    CHECK_EQ_U(c.yaw_offset_cdeg, 250);
+    CHECK_EQ_U(c.sensor_ccw, 0u);
     c.body_length_mm = 10u;
     CHECK(!n10_safety_config_valid(&c));
     c = default_cfg();
@@ -133,7 +147,7 @@ static void test_config_and_init(void)
     CHECK(!n10_safety_config_valid(&c));
 
     n10_safety_t s;
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     n10_safety_output_t out;
     const n10_safety_motion_t stopped = {0.0f, 0.0f, 0.0f, 0.0f};
     n10_safety_evaluate(&s, 1000u, &stopped, false, &out);
@@ -156,7 +170,7 @@ static void test_config_and_init(void)
 static void test_acquire_and_clear_room(void)
 {
     n10_safety_t s;
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     uint32_t seq = 0u, now = 1000u, rot = 0u;
     const scene_t room = {NULL, 0u, 2500u};
     feed_rev(&s, &seq, &now, &rot, &room);
@@ -182,7 +196,7 @@ static void test_acquire_and_clear_room(void)
 static void test_front_risk_latch_and_latched_semantics(void)
 {
     n10_safety_t s;
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     uint32_t seq = 0u, now = 1000u, rot = 0u;
     const obstacle_t front = {CDEG(0), CDEG(20), 80u};
     const scene_t blocked = {&front, 1u, 2500u};
@@ -242,7 +256,7 @@ static void test_front_risk_latch_and_latched_semantics(void)
 static void test_clearance_threshold_speed_dependence(void)
 {
     n10_safety_t s;
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     uint32_t seq = 0u, now = 1000u, rot = 0u;
     const obstacle_t front = {CDEG(0), CDEG(20), 200u};
     const scene_t scene = {&front, 1u, 2500u};
@@ -264,9 +278,10 @@ static void test_side_and_rear_geometry(void)
     n10_safety_t s;
     n10_safety_output_t out;
     uint32_t seq = 0u, now = 1000u, rot = 0u;
+    const n10_safety_motion_t stopped = { 0.0f, 0.0f, 0.0f, 0.0f };
 
     /* Obstacle 300 mm to the left (90 deg) is outside forward corridor. */
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     const obstacle_t left = {CDEG(90), CDEG(8), 300u};
     const scene_t side = {&left, 1u, 2500u};
     feed_rev(&s, &seq, &now, &rot, &side);
@@ -281,9 +296,32 @@ static void test_side_and_rear_geometry(void)
     CHECK_EQ_U(out.state, N10_SAFETY_RISK_LATCHED);
     CHECK((out.reason & N10_SAFETY_REASON_RISK_ROT) != 0u);
 
+    /* Straight command with small measured yaw-rate ripple (left/right wheel
+     * acceleration asymmetry) must NOT be treated as in-place rotation: the
+     * 300 mm side obstacle is outside the forward corridor. */
+    init_test(&s, 1000u);
+    seq = 0u; now = 1000u; rot = 0u;
+    feed_rev(&s, &seq, &now, &rot, &side);
+    const n10_safety_motion_t straight_ripple = {0.1f, 0.0f, 0.08f, 0.06f};
+    n10_safety_evaluate(&s, now, &straight_ripple, false, &out);
+    CHECK_EQ_U(out.state, N10_SAFETY_READY);
+    /* With no translation demand at all, an encoder-measured spin must persist
+     * for N10_SAFETY_SPIN_CONFIRM_MS (straight braking can cause a brief
+     * differential ripple); a single transient sample does not latch. */
+    const n10_safety_motion_t coast_spin = {0.0f, 0.0f, 0.0f, 0.2f};
+    n10_safety_evaluate(&s, now, &coast_spin, false, &out);
+    CHECK_EQ_U(out.state, N10_SAFETY_READY);
+    n10_safety_evaluate(&s, now, &stopped, false, &out); /* timer reset */
+    for (int r = 0; r < 5 && out.state == N10_SAFETY_READY; ++r) {
+        feed_rev(&s, &seq, &now, &rot, &side);
+        n10_safety_evaluate(&s, now, &coast_spin, false, &out);
+    }
+    CHECK_EQ_U(out.state, N10_SAFETY_RISK_LATCHED);
+    CHECK((out.reason & N10_SAFETY_REASON_RISK_ROT) != 0u);
+
     /* Rear obstacle: 250 mm behind -> reverse 200 mm/s latches REAR, forward
      * 200 mm/s does not (it is outside the forward swept band). */
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     seq = 0u; now = 1000u; rot = 0u;
     const obstacle_t rear = {CDEG(180), CDEG(8), 250u};
     const scene_t behind = {&rear, 1u, 2500u};
@@ -297,7 +335,7 @@ static void test_side_and_rear_geometry(void)
     CHECK((out.reason & N10_SAFETY_REASON_RISK_FRONT) == 0u);
 
     /* Rear obstacle 500 mm behind: gap from rear edge = 290 mm > 190 mm. */
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     seq = 0u; now = 1000u; rot = 0u;
     const obstacle_t far_rear = {CDEG(180), CDEG(8), 500u};
     const scene_t far_behind = {&far_rear, 1u, 2500u};
@@ -309,7 +347,7 @@ static void test_side_and_rear_geometry(void)
 static void test_coasting_measured_velocity(void)
 {
     n10_safety_t s;
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     uint32_t seq = 0u, now = 1000u, rot = 0u;
     const obstacle_t front = {CDEG(0), CDEG(20), 80u};
     const scene_t scene = {&front, 1u, 2500u};
@@ -322,7 +360,7 @@ static void test_coasting_measured_velocity(void)
     CHECK((out.reason & N10_SAFETY_REASON_RISK_FRONT) != 0u);
 
     /* Command and measured in opposite directions: both must be checked. */
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     seq = 0u; now = 1000u; rot = 0u;
     const obstacle_t rear = {CDEG(180), CDEG(8), 250u};
     const scene_t behind = {&rear, 1u, 2500u};
@@ -336,7 +374,7 @@ static void test_coasting_measured_velocity(void)
 static void test_nodata_fault_and_clear_rules(void)
 {
     n10_safety_t s;
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     uint32_t seq = 0u, now = 1000u, rot = 0u;
     const scene_t clear = {NULL, 0u, 2500u};
     feed_rev(&s, &seq, &now, &rot, &clear);
@@ -381,7 +419,7 @@ static void test_nodata_fault_and_clear_rules(void)
 static void test_coverage_gap_fault(void)
 {
     n10_safety_t s;
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     uint32_t seq = 0u, now = 1000u, rot = 0u;
     const scene_t clear = {NULL, 0u, 2500u};
     feed_rev(&s, &seq, &now, &rot, &clear);
@@ -415,7 +453,7 @@ static void test_coverage_gap_fault(void)
 static void test_quality_faults(void)
 {
     n10_safety_t s;
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     uint32_t seq = 0u, now = 1000u, rot = 0u;
     const scene_t clear = {NULL, 0u, 2500u};
     n10_safety_note_parse(&s, 0u, 9u, now);
@@ -464,7 +502,7 @@ static void test_quality_faults(void)
 static void test_orientation_and_scan(void)
 {
     n10_safety_t s;
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     uint32_t seq = 0u, now = 1000u, rot = 0u;
     const obstacle_t side = {CDEG(90), CDEG(6), 400u};
     const scene_t scene = {&side, 1u, 2500u};
@@ -495,7 +533,7 @@ static void test_orientation_and_scan(void)
 static void test_out_of_range_zero_and_intensity(void)
 {
     n10_safety_t s;
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     uint32_t seq = 0u, now = 1000u, rot = 0u;
     const scene_t far = {NULL, 0u, 0xFFFFu};
     feed_rev(&s, &seq, &now, &rot, &far);
@@ -506,7 +544,7 @@ static void test_out_of_range_zero_and_intensity(void)
     CHECK_EQ_U(out.nearest_mm, 6000u);
 
     /* Distance 0 is treated as an obstacle at 0 -> latches on motion. */
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     seq = 0u; now = 1000u; rot = 0u;
     const obstacle_t zero = {CDEG(0), CDEG(20), 0u};
     const scene_t zero_scene = {&zero, 1u, 2500u};
@@ -514,6 +552,33 @@ static void test_out_of_range_zero_and_intensity(void)
     n10_safety_evaluate(&s, now, &fwd300, false, &out);
     CHECK_EQ_U(out.state, N10_SAFETY_RISK_LATCHED);
     CHECK_EQ_U(out.front_mm, 0u);
+
+    /* Weak zero-distance returns (measured noise: intensity 5..7) are dropped:
+     * they neither create a 0 mm obstacle nor make the sector look dangerous. */
+    init_test(&s, 1000u);
+    seq = 0u; now = 1000u; rot = 0u;
+    for (unsigned r = 0; r < 30u; ++r) {
+        n10_frame_t wf;
+        uint32_t start = rot;
+        memset(&wf, 0, sizeof(wf));
+        wf.speed_us = 4166u;
+        wf.start_angle_cdeg = (uint16_t)start;
+        wf.end_angle_cdeg = (uint16_t)((start + 1200u) % 36000u);
+        for (unsigned i = 0; i < N10_POINTS_PER_FRAME; ++i) {
+            wf.points[i].distance_mm = 2500u;
+            wf.points[i].intensity = 150u;
+        }
+        /* one weak zero return per frame, like the real noise captures */
+        wf.points[3].distance_mm = 0u;
+        wf.points[3].intensity = 5u;
+        rot = (rot + 1200u) % 36000u;
+        now += 3u;
+        n10_safety_on_frame(&s, &wf, ++seq, now);
+    }
+    n10_safety_evaluate(&s, now, &fwd300, false, &out);
+    CHECK_EQ_U(out.state, N10_SAFETY_READY);
+    CHECK(out.nearest_mm >= 2400u);
+    CHECK(out.front_mm >= 2400u);
 
     /* Intensity filter: weak echo ignored only when min_intensity > 0. */
     n10_safety_config_t cfg = default_cfg();
@@ -546,7 +611,7 @@ static void test_field_boundary_and_max_speed(void)
     /* 1.5 x 2.5 m field, centered start: walls at +/-1250 mm longitudinal and
      * +/-750 mm lateral (from center). Sensor is 105 mm ahead of center. */
     n10_safety_t s;
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     uint32_t seq = 0u, now = 1000u, rot = 0u;
     const scene_t field = {NULL, 0u, 2500u, 1, 1250, 750, 105};
     feed_rev(&s, &seq, &now, &rot, &field);
@@ -560,7 +625,7 @@ static void test_field_boundary_and_max_speed(void)
     /* A wall 300 mm ahead at 300 mm/s is inside the 255 mm envelope. */
     const obstacle_t close_wall = {CDEG(0), CDEG(180), 300u};
     const scene_t near_front = {&close_wall, 1u, 2500u, 1, 1250, 750, 105};
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     seq = 0u; now = 1000u; rot = 0u;
     feed_rev(&s, &seq, &now, &rot, &near_front);
     n10_safety_evaluate(&s, now, &fwd300, false, &out);
@@ -569,7 +634,7 @@ static void test_field_boundary_and_max_speed(void)
 
     /* Rotating inside the field at the center: every wall is > 360 mm from
      * the vehicle center, so the rotation envelope is clear. */
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     seq = 0u; now = 1000u; rot = 0u;
     feed_rev(&s, &seq, &now, &rot, &field);
     const n10_safety_motion_t spin = {0.0f, 0.5f, 0.0f, 0.0f};
@@ -577,7 +642,7 @@ static void test_field_boundary_and_max_speed(void)
     CHECK_EQ_U(out.state, N10_SAFETY_READY);
 
     /* Near the front wall (center only 300 mm behind it) rotation is unsafe. */
-    n10_safety_init(&s, NULL, 1000u);
+    init_test(&s, 1000u);
     seq = 0u; now = 1000u; rot = 0u;
     const scene_t narrow = {NULL, 0u, 2500u, 1, 350, 750, 105};
     feed_rev(&s, &seq, &now, &rot, &narrow);

@@ -126,6 +126,8 @@ typedef struct {
     uint16_t latch_count;
     uint32_t last_stop_ms;
     uint16_t max_latency_ms;
+    bool spin_active;          /* 正在计时“无平移需求但实测自转” */
+    uint32_t spin_since_ms;
     uint32_t frames_seen;
     uint32_t seq_gaps_total;
     uint32_t parse_events_total;
@@ -145,13 +147,33 @@ typedef struct {
 #define N10_SAFETY_DEFAULT_STALE_MS         150u
 #define N10_SAFETY_DEFAULT_COVERAGE_AGE_MS  300u
 #define N10_SAFETY_DEFAULT_GAP_LIMIT        15u
-#define N10_SAFETY_DEFAULT_YAW_OFFSET_CDEG  0
-#define N10_SAFETY_DEFAULT_SENSOR_CCW       1u
+/*
+ * 安装角标定（2026-12-17 实车架空，USART1 safe:scan + 遥测 v3）：
+ *   - 障碍物置于车头正前方约40cm：默认映射(0°,CCW)读到扇区中心 +2.5°（0..5°），
+ *     说明传感器正前≈车头正前；
+ *   - 同一障碍物移到车左侧：默认映射读到 -57.5°（车体右侧方向），说明传感器
+ *     角度增大方向是俯视顺时针；因此 sensor_ccw=0（vehicle = offset - sensor）。
+ *   - 取 offset=+250 cdeg(2.5°) 补偿扇区量化；标定后左侧障碍读到 +62.5°（左侧），
+ *     与车体坐标 +CCW/左 一致。数值量化误差 ≤ 半个扇区(2.5°)，侧向裕量 60mm 覆盖。
+ */
+#define N10_SAFETY_DEFAULT_YAW_OFFSET_CDEG  250
+#define N10_SAFETY_DEFAULT_SENSOR_CCW       0u
 #define N10_SAFETY_DEFAULT_MIN_INTENSITY    0u
 
 /* 运动门限：小于该值视为静止，不做该方向碰撞预测。 */
 #define N10_SAFETY_V_EPS_MM_S   5.0f
 #define N10_SAFETY_W_EPS_RAD_S  0.030f
+/* 无平移需求时编码器测得原地旋转需持续该时间才按旋转风险处理：
+ * 直线刹车末段左右轮速差会短暂 >0.03 rad/s，250 ms 持续门限避免误锁存。 */
+#define N10_SAFETY_SPIN_CONFIRM_MS 250u
+
+/*
+ * 实测（2026-12-17，架空静止、288 帧/4608 点）：距离 0 的原始点只出现 2 次，
+ * 强度分别为 5、7（其余点强度 5..202，没有 <500 mm 的近距离回波）。因此把
+ * “0 距离且强度 ≤ 本阈值”的弱回波视为噪声点丢弃（不更新扇区，也不当作近障）；
+ * 若 0 距离回波强度更高，仍在安全逻辑里按 0 mm 障碍保守处理。
+ */
+#define N10_SAFETY_ZERO_NOISE_MAX_INTENSITY 20u
 
 void n10_safety_config_default(n10_safety_config_t *cfg);
 bool n10_safety_config_valid(const n10_safety_config_t *cfg);

@@ -448,6 +448,32 @@ static int comm_handle_n10(const char *args, size_t len)
         }
         return rc;
     }
+    if (len == 3u && memcmp(args, "raw", 3u) == 0) {
+        /* 诊断：把最近一帧原样打印成 5 行（每行 ≤8 个值），供主机采样分析
+         * 0 距离/0xFFFF/强度等真实点云特性。不参与控制。 */
+        n10_lidar_data_t data;
+        if (!n10_lidar_read(&data)) {
+            (void)app_log_text("n10_raw", "NODATA");
+            return ERR_OK;
+        }
+        const uint32_t hdr[4] = {
+            data.sequence, data.frame.start_angle_cdeg,
+            data.frame.end_angle_cdeg, data.frame.speed_us,
+        };
+        (void)app_log_u32("n10_raw_hdr", hdr, 4u);
+        for (unsigned half = 0u; half < 2u; ++half) {
+            uint32_t d[8];
+            uint32_t inten[8];
+            for (unsigned j = 0u; j < 8u; ++j) {
+                const n10_point_t *p = &data.frame.points[half * 8u + j];
+                d[j] = p->distance_mm;
+                inten[j] = p->intensity;
+            }
+            (void)app_log_u32(half == 0u ? "n10_raw_d0" : "n10_raw_d1", d, 8u);
+            (void)app_log_u32(half == 0u ? "n10_raw_i0" : "n10_raw_i1", inten, 8u);
+        }
+        return ERR_OK;
+    }
     if (len == 5u && memcmp(args, "start", 5u) == 0) {
         return n10_lidar_request_motor(true);
     }
@@ -469,16 +495,18 @@ static uint32_t comm_now_ms(void)
 
 static void log_safety_snapshot(const n10_safety_output_t *so)
 {
-    const uint32_t values[10] = {
+    const uint32_t values[8] = {
         (uint32_t)so->state, (uint32_t)so->reason,
         (uint32_t)so->coverage_pct, (uint32_t)so->fresh_sectors,
         (uint32_t)so->nearest_mm, (uint32_t)so->front_mm,
         (uint32_t)so->frame_age_ms, (uint32_t)so->latch_count,
-        (uint32_t)so->max_latency_ms, so->last_stop_age_ms,
     };
-    (void)app_log_u32("safe_stats", values, 10u);
-    const uint32_t angle = (uint32_t)(int32_t)so->nearest_angle_cdeg;
-    (void)app_log_u32("safe_nearest_angle_cdeg", &angle, 1u);
+    (void)app_log_u32("safe_stats", values, 8u);
+    const uint32_t detail[4] = {
+        (uint32_t)so->max_latency_ms, so->last_stop_age_ms,
+        so->last_stop_ms, (uint32_t)(int32_t)so->nearest_angle_cdeg,
+    };
+    (void)app_log_u32("safe_detail", detail, 4u);
 }
 
 static void log_safety_orientation(const n10_safety_config_t *cfg)
@@ -531,7 +559,8 @@ static int comm_handle_safe(const char *args, size_t len)
             return rc;
         for (unsigned i = 0u; i < N10_SAFETY_SCAN_BINS; ++i)
             values[i] = bins[i];
-        (void)app_log_u32("safe_scan", values, N10_SAFETY_SCAN_BINS);
+        (void)app_log_u32("safe_scan0", values, 6u);
+        (void)app_log_u32("safe_scan1", values + 6u, 6u);
         return ERR_OK;
     }
 
