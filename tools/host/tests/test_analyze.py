@@ -1,0 +1,73 @@
+from __future__ import annotations
+
+import unittest
+
+from gc_host.analyze import analyze
+
+
+def make_row(t: float, seq: int, meas: float, duty: int, phase: str = "on") -> dict[str, str]:
+    return {
+        "host_time_s": str(t), "phase": phase, "command_v_mm_s": "100" if phase == "on" else "0",
+        "command_w_mrad_s": "0", "version": "1", "flags": "14", "mode": "0",
+        "sequence": str(seq), "uptime_ms": str(int(t * 1000)), "estop_count": "0",
+        "ctrl_overruns": "0", "ctrl_max_late_ms": "0", "telemetry_hz": "50",
+        "cmd_v_mm_s": "100" if phase == "on" else "0", "cmd_w_mrad_s": "0",
+        "meas_v_mm_s": "0", "meas_w_mrad_s": "0",
+        "meas_rpm_left": str(meas), "meas_rpm_right": str(meas), "target_rpm_left": "40",
+        "target_rpm_right": "40", "duty_left": str(duty), "duty_right": str(duty),
+        "yaw_deg": "0", "imu_age_ms": "6", "telemetry_drops": "0",
+    }
+
+
+class AnalyzeTests(unittest.TestCase):
+    def test_known_step_metrics_and_gap_detection(self) -> None:
+        # 40rpm target: pre 0, rises linearly to 50 (25% overshoot), settles at 40.
+        rows = []
+        for j in range(5):
+            rows.append(make_row(j / 50, j, 0.0, 0, "pre"))
+        seq = 4
+        for j in range(1, 101):
+            t = 0.1 + j / 50
+            if j <= 10:
+                meas = 5.0 * j
+            elif j <= 20:
+                meas = 50.0 - (j - 10)
+            else:
+                meas = 40.0
+            seq += 1
+            if j == 30:
+                seq += 3  # simulate three missing telemetry frames
+            rows.append(make_row(t, seq, meas, 160))
+        result = analyze(rows, steady_window_s=1.0)
+        self.assertEqual(result["integrity"]["sequence_missing"], 3)
+        self.assertEqual(len(result["integrity"]["sequence_gaps"]), 1)
+        left = result["left"]
+        self.assertEqual(left["target_rpm"], 40.0)
+        self.assertAlmostEqual(left["peak_abs_rpm"], 50.0, places=4)
+        self.assertAlmostEqual(left["overshoot_pct"], 25.0, places=2)
+        self.assertAlmostEqual(left["steady_mean_rpm"], 40.0, places=4)
+        self.assertAlmostEqual(left["steady_error_rpm"], 0.0, places=4)
+        self.assertEqual(left["steady_mean_duty"], 160.0)
+        self.assertTrue(left["settled_before_on_end"])
+
+    def test_never_settled_is_reported_not_hidden(self) -> None:
+        rows = []
+        for j in range(1, 31):
+            t = j / 50
+            rows.append(make_row(t, j, 30.0, 100, "on"))
+            rows[-1]["target_rpm_left"] = rows[-1]["target_rpm_right"] = "40"
+            rows[-1]["command_v_mm_s"] = "100"
+            rows[-1]["cmd_v_mm_s"] = "100"
+        result = analyze(rows, steady_window_s=0.2)
+        self.assertFalse(result["left"]["settled_before_on_end"])
+        self.assertIsNone(result["left"]["settle_ms"])
+
+    def test_bad_csv_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            analyze([])
+        with self.assertRaises(ValueError):
+            analyze([{"host_time_s": "0"}])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -23,6 +23,9 @@ python -m gc_host step --port COM7 --v 200 --w 0 --pre 0.5 --on 2.5 --post 1.5 -
 
 # 用 UART1 控制台读/改参数（不是 USART3）
 python -m gc_host console --port COM30 --cmd dump --wait 0.5
+
+# 离线分析 step 的 CSV（无串口依赖）：数据完整性、超调、上升/稳态/调节时间
+python -m gc_host.analyze ..\..\reports\step.csv
 python -m gc_host console --port COM30 --cmd "pid:0,3.5,18,0" --wait 0.4
 
 # 单独锁存急停（一帧即锁存；脚本发 3 帧冗余）
@@ -130,7 +133,7 @@ cd tools/host
 python -m unittest discover -s tests -v
 ```
 
-当前 **16 项**：旧文档示例帧仍逐字节一致、CRC、新帧、全字段遥测黄金向量、range 校验、粘包/拆包/坏 CRC/坏长度重同步、CLI 正常结束零速与中断发急停、旧缓存突发拒绝/实时遥测接受门槛。串口实收需 pyserial + 实际 USART3 适配器；离线测试不需要硬件。
+当前 **19 项**：旧文档示例帧仍逐字节一致、CRC、新帧、全字段遥测黄金向量、range 校验、粘包/拆包/坏 CRC/坏长度重同步、CLI 正常结束零速与中断发急停、旧缓存突发拒绝/实时遥测接受门槛，以及 `gc_host.analyze` 的已知阶跃指标/缺失帧检测/未收敛不掩盖。串口实收需 pyserial + 实际 USART3 适配器；离线测试不需要硬件。
 
 新增二进制命令或遥测字段时：同步改 `Core/App/log/host_protocol.h`（C 真源）、`gc_host/protocol.py` 的布局/常量、两组测试和本表；如果修改遥测长度/版本，升级 `HOST_TELEMETRY_VERSION`，不要悄悄复用 v1。
 
