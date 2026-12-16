@@ -15,6 +15,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ------------------------------------------------------------------ */
@@ -60,6 +61,8 @@ static int comm_handle_dump(const char *args, size_t len);
 static int comm_handle_stop(const char *args, size_t len);
 static int comm_handle_clear(const char *args, size_t len);
 static int comm_handle_n10(const char *args, size_t len);
+static int comm_handle_safe(const char *args, size_t len);
+static void log_safety_snapshot(const n10_safety_output_t *so);
 
 /* 以后加电机/舵机只需加一行表项和处理函数。 */
 static const command_entry_t commands[] = {
@@ -74,6 +77,7 @@ static const command_entry_t commands[] = {
     {"stop", comm_handle_stop},
     {"clear", comm_handle_clear},
     {"n10", comm_handle_n10},
+    {"safe", comm_handle_safe},
 };
 
 /* ------------------------------------------------------------------ */
@@ -281,6 +285,12 @@ static int comm_handle_stat(const char *args, size_t len)
     }
 
     {
+        n10_safety_output_t so;
+        if (motor_control_get_safety(&so) == ERR_OK)
+            log_safety_snapshot(&so);
+    }
+
+    {
         const uint32_t values[2] = {
             s_proto_error_total, s_proto_error_suppressed,
         };
@@ -301,6 +311,7 @@ static int comm_handle_help(const char *args, size_t len)
     app_log_text("help", "bin:01=vel 02=servo 03=estop 04=clear 05=hz 06=yawhold 07=yawrel");
     app_log_text("help", "text: USART1   bin+telem: USART3");
     app_log_text("help", "n10[:stat|start|stop]  USART10 230400 8N1");
+    app_log_text("help", "safe[:stat|scan|yaw:<cdeg>|mirror:<0|1>]  N10 collision safety");
     return ERR_OK;
 }
 
@@ -443,6 +454,117 @@ static int comm_handle_n10(const char *args, size_t len)
     if (len == 4u && memcmp(args, "stop", 4u) == 0) {
         return n10_lidar_request_motor(false);
     }
+    return ERR_INVAL;
+}
+
+/* ------------------------------------------------------------------ */
+/* N10 碰撞安全层（USART1 文本诊断/标定）                                */
+/* ------------------------------------------------------------------ */
+
+static uint32_t comm_now_ms(void)
+{
+    return (uint32_t)(((uint64_t)xTaskGetTickCount() * 1000u) /
+                      (uint32_t)configTICK_RATE_HZ);
+}
+
+static void log_safety_snapshot(const n10_safety_output_t *so)
+{
+    const uint32_t values[10] = {
+        (uint32_t)so->state, (uint32_t)so->reason,
+        (uint32_t)so->coverage_pct, (uint32_t)so->fresh_sectors,
+        (uint32_t)so->nearest_mm, (uint32_t)so->front_mm,
+        (uint32_t)so->frame_age_ms, (uint32_t)so->latch_count,
+        (uint32_t)so->max_latency_ms, so->last_stop_age_ms,
+    };
+    (void)app_log_u32("safe_stats", values, 10u);
+    const uint32_t angle = (uint32_t)(int32_t)so->nearest_angle_cdeg;
+    (void)app_log_u32("safe_nearest_angle_cdeg", &angle, 1u);
+}
+
+static void log_safety_orientation(const n10_safety_config_t *cfg)
+{
+    const uint32_t values[6] = {
+        (uint32_t)(int32_t)cfg->yaw_offset_cdeg, (uint32_t)cfg->sensor_ccw,
+        cfg->body_length_mm, cfg->body_width_mm, cfg->stop_margin_mm,
+        cfg->max_range_mm,
+    };
+    (void)app_log_u32("safe_orient", values, 6u);
+}
+
+static bool parse_long_arg(const char *args, size_t len, long *out)
+{
+    char buf[24];
+    char *end = NULL;
+    long value;
+
+    if (!args || len == 0u || len >= sizeof(buf) || !out)
+        return false;
+    memcpy(buf, args, len);
+    buf[len] = '\0';
+    value = strtol(buf, &end, 10);
+    if (end == buf || *end != '\0')
+        return false;
+    *out = value;
+    return true;
+}
+
+static int comm_handle_safe(const char *args, size_t len)
+{
+    n10_safety_config_t cfg;
+    n10_safety_output_t so;
+
+    if (len == 0u || (len == 4u && memcmp(args, "stat", 4u) == 0)) {
+        int rc = motor_control_get_safety(&so);
+        if (rc != ERR_OK)
+            return rc;
+        log_safety_snapshot(&so);
+        if (n10_lidar_safety_get_config(&cfg) == ERR_OK)
+            log_safety_orientation(&cfg);
+        return ERR_OK;
+    }
+
+    if (len == 4u && memcmp(args, "scan", 4u) == 0) {
+        uint16_t bins[N10_SAFETY_SCAN_BINS];
+        uint32_t values[N10_SAFETY_SCAN_BINS];
+        int rc = n10_lidar_safety_scan(bins, comm_now_ms(), 500u);
+        if (rc != ERR_OK)
+            return rc;
+        for (unsigned i = 0u; i < N10_SAFETY_SCAN_BINS; ++i)
+            values[i] = bins[i];
+        (void)app_log_u32("safe_scan", values, N10_SAFETY_SCAN_BINS);
+        return ERR_OK;
+    }
+
+    if (len > 4u && memcmp(args, "yaw:", 4u) == 0) {
+        long yaw;
+        if (!parse_long_arg(args + 4u, len - 4u, &yaw) ||
+            yaw < -18000 || yaw > 18000)
+            return ERR_INVAL;
+        if (n10_lidar_safety_get_config(&cfg) != ERR_OK)
+            return ERR_STATE;
+        if (n10_lidar_safety_set_orientation((int16_t)yaw, cfg.sensor_ccw,
+                                             comm_now_ms()) != ERR_OK)
+            return ERR_STATE;
+        (void)n10_lidar_safety_get_config(&cfg);
+        log_safety_orientation(&cfg);
+        return ERR_OK;
+    }
+
+    if (len > 7u && memcmp(args, "mirror:", 7u) == 0) {
+        long mirror;
+        if (!parse_long_arg(args + 7u, len - 7u, &mirror) ||
+            (mirror != 0 && mirror != 1))
+            return ERR_INVAL;
+        if (n10_lidar_safety_get_config(&cfg) != ERR_OK)
+            return ERR_STATE;
+        if (n10_lidar_safety_set_orientation(cfg.yaw_offset_cdeg, (uint8_t)mirror,
+                                             comm_now_ms()) != ERR_OK)
+            return ERR_STATE;
+        (void)n10_lidar_safety_get_config(&cfg);
+        log_safety_orientation(&cfg);
+        return ERR_OK;
+    }
+
     return ERR_INVAL;
 }
 

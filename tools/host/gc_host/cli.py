@@ -15,6 +15,7 @@ from .protocol import (
     CMD_TELEMETRY,
     MAX_V_MRAD_S,
     MAX_V_MM_S,
+    SAFETY_STATE_READY,
     TELEMETRY_HZ_DEFAULT,
     Frame,
     FrameParser,
@@ -102,8 +103,26 @@ def _fmt_telemetry(t: Telemetry) -> str:
         f"duty=({t.duty_left},{t.duty_right}) yaw={t.yaw_deg:.2f} "
         f"imu_age={t.imu_age_ms} yaw_target={t.yaw_target_cdeg} "
         f"yaw_err={t.yaw_error_cdeg} yaw_w={t.yaw_cmd_mrad_s} overruns={t.ctrl_overruns} "
-        f"max_late={t.ctrl_max_late_ms}ms drops={t.telemetry_drops}"
+        f"max_late={t.ctrl_max_late_ms}ms drops={t.telemetry_drops} "
+        f"safety={t.safety_state} reason=0x{t.safety_reason:04X} "
+        f"cov={t.safety_coverage_pct}%({t.safety_fresh_sectors}) "
+        f"near={t.safety_nearest_mm}@{t.safety_nearest_angle_cdeg} "
+        f"front={t.safety_front_mm} age={t.safety_frame_age_ms} "
+        f"latches={t.safety_latch_count} maxlat={t.safety_max_latency_ms} "
+        f"brake_age={t.safety_last_brake_age_ms}"
     )
+
+
+def _safety_refusal(t: Telemetry) -> str | None:
+    """Return a refusal reason when the v3 safety layer is not READY."""
+    if getattr(t, "version", 0) < 3:
+        return "firmware telemetry has no v3 N10 safety status"
+    if t.safety_state != SAFETY_STATE_READY:
+        return (
+            f"N10 safety state={t.safety_state} reason=0x{t.safety_reason:04X} "
+            f"coverage={t.safety_coverage_pct}% frame_age={t.safety_frame_age_ms}ms"
+        )
+    return None
 
 
 def _cmd_monitor(args) -> int:
@@ -248,6 +267,11 @@ def _cmd_drive(args) -> int:
         if latest is not None and latest.estop_latched and not args.allow_latched:
             print("refusing to drive: firmware E-stop is latched; send `clear` first", file=sys.stderr)
             return 3
+        if latest is not None:
+            refusal = _safety_refusal(latest)
+            if refusal is not None:
+                print(f"refusing to drive: {refusal}", file=sys.stderr)
+                return 5
 
         frame = velocity_frame(args.v, args.w)
         period = 1.0 / args.rate
@@ -316,6 +340,7 @@ def _cmd_step(args) -> int:
     writer = None
     latest: Telemetry | None = None
     interrupted = False
+    safety_tripped = False
     telemetry_count = 0
     frames_sent = 0
     yaw_requested = args.yaw_hold_cdeg is not None
@@ -342,6 +367,10 @@ def _cmd_step(args) -> int:
         if latest.estop_latched:
             print("refusing to move: firmware E-stop is latched; send `clear` first", file=sys.stderr)
             return 3
+        refusal = _safety_refusal(latest)
+        if refusal is not None:
+            print(f"refusing to move: {refusal}; wait for full coverage / send `clear`", file=sys.stderr)
+            return 5
 
         if yaw_requested:
             port.write(yaw_hold_frame(args.yaw_hold_cdeg))
@@ -414,6 +443,11 @@ def _cmd_step(args) -> int:
                     }
                     row.update(status.as_dict())
                     writer.writerow(row)
+                if status.safety_latched:
+                    safety_tripped = True
+                    break
+            if safety_tripped:
+                break
             pause = min(0.002, max(0.0, next_send - time.monotonic()))
             if pause > 0:
                 time.sleep(pause)
@@ -442,6 +476,9 @@ def _cmd_step(args) -> int:
     print(f"step v={args.v} mm/s w={args.w} mrad/s on={args.on}s sent={frames_sent} frames; telemetry={telemetry_count}")
     if latest is not None:
         print(_fmt_telemetry(latest))
+    if safety_tripped:
+        print("N10 safety layer latched during step; motion was revoked by firmware", file=sys.stderr)
+        return 4
     return 130 if interrupted else 0
 
 
@@ -464,7 +501,7 @@ def _cmd_clear(args) -> int:
         port.write(set_telemetry_hz_frame(TELEMETRY_HZ_DEFAULT))
         port.write(clear_estop_frame())
         last = _wait_live_telemetry(port, parser, args.timeout, TELEMETRY_HZ_DEFAULT)
-        if last is not None and not last.estop_latched:
+        if last is not None and not last.estop_latched and not last.safety_latched:
             print(_fmt_telemetry(last))
             print("E-stop cleared; no velocity has been sent")
             return 0

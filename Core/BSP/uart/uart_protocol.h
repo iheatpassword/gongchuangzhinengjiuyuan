@@ -38,7 +38,7 @@
 #define UART_PROTO_SOF0         0xAAu    /* 帧头第 1 字节 */
 #define UART_PROTO_SOF1         0x55u    /* 帧头第 2 字节 */
 #define UART_PROTO_DEV_ID_BROADCAST 0xFFu /* 广播地址，不能作为设备自身 ID */
-#define UART_PROTO_MAX_PAYLOAD  64u      /* 单个包最大数据长度 */
+#define UART_PROTO_MAX_PAYLOAD  96u      /* 单个包最大数据长度（v3 遥测 88B） */
 #define UART_PROTO_CRC8_POLY    0x07u    /* CRC-8 生成多项式 */
 #define UART_PROTO_CRC8_INIT    0x00u    /* CRC-8 初值 */
 #define UART_PROTO_OVERHEAD     6u       /* AA 55 DEV CMD LEN CKSUM(1) */

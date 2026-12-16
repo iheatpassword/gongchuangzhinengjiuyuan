@@ -20,7 +20,7 @@
  *   0x07 退出航向   LEN=0   回直接速度模式；清旧速度，必须重新发0x01
  *
  * 上行命令：
- *   0x81 周期遥测   v2 LEN=64（仍兼容解析v1 LEN=56），布局见 host_telemetry_pack()
+ *   0x81 周期遥测   v3 LEN=88（兼容解析v2 LEN=64 / v1 LEN=56），布局见 host_telemetry_pack()
  *   0xFF 未知/非法命令应答，LEN=1，payload 为原命令码
  */
 
@@ -35,8 +35,10 @@
 #define HOST_CMD_TELEMETRY      0x81u
 #define HOST_CMD_ERROR          0xFFu
 
-#define HOST_TELEMETRY_VERSION      2u
-#define HOST_TELEMETRY_PAYLOAD_SIZE 64u
+#define HOST_TELEMETRY_VERSION      3u
+#define HOST_TELEMETRY_V3_SIZE      88u
+#define HOST_TELEMETRY_V2_SIZE      64u
+#define HOST_TELEMETRY_PAYLOAD_SIZE HOST_TELEMETRY_V3_SIZE
 #define HOST_TELEMETRY_V1_SIZE      56u
 #define HOST_TELEMETRY_HZ_DEFAULT   20u
 #define HOST_TELEMETRY_HZ_MAX       50u
@@ -58,7 +60,7 @@
 #define HOST_MODE_YAW_FAULT 2u
 
 typedef struct {
-    uint8_t version;      /* 写入快照的协议版本：1 或 2 */
+    uint8_t version;      /* 写入快照的协议版本：1、2 或 3 */
     uint16_t flags;
     uint8_t mode;
     uint32_t sequence;
@@ -85,10 +87,24 @@ typedef struct {
     int16_t yaw_error_cdeg;  /* wrap到(-180,180]的CCW航向误差，度*100 */
     int16_t yaw_cmd_mrad_s;  /* 航向外环输出（已限幅）；直接模式为0 */
     uint16_t reserved;
+    /* v3 新增 24 字节（offset 64..87）：N10 碰撞安全层观测。v1/v2 发送时不存在。 */
+    uint8_t safety_state;            /* 0 INIT 1 READY 2 RISK_LATCHED 3 FAULT_LATCHED */
+    uint8_t safety_coverage_pct;     /* 新鲜扇区百分比 0..100 */
+    uint8_t safety_fresh_sectors;    /* 新鲜扇区数 0..72 */
+    uint8_t safety_flags;            /* bit0=安全层锁存中 */
+    uint16_t safety_reason;          /* 锁存/告警原因位图 */
+    uint16_t safety_nearest_mm;      /* 全向最近有效距离；无数据 0xFFFF */
+    int16_t safety_nearest_angle_cdeg; /* 最近扇区中心角，车体坐标 +CCW/左 */
+    uint16_t safety_front_mm;        /* 车头±45°最小距离；无数据 0xFFFF */
+    uint16_t safety_frame_age_ms;    /* 最新合法帧年龄；从未收到 0xFFFF */
+    uint16_t safety_latch_count;     /* 上电以来安全层锁存次数 */
+    uint16_t safety_max_latency_ms;  /* READY且运动时最坏最新帧年龄 */
+    uint32_t safety_last_brake_ms;   /* 最近一次安全层强制制动时的 uptime_ms；无=0xFFFFFFFF */
+    uint16_t safety_last_brake_age_ms; /* 距最近制动毫秒；无=0xFFFF */
 } host_telemetry_t;
 
 /*
- * 将快照按 t->version 编码为 v1 56 字节或 v2 64 字节小端 payload（不含帧/CRC）。
+ * 将快照按 t->version 编码为 v1 56 / v2 64 / v3 88 字节小端 payload（不含帧/CRC）。
  * 返回写入字节数；容量不足或参数为空返回 0。纯 C，无 RTOS/硬件依赖。
  */
 size_t host_telemetry_pack(uint8_t *out, size_t capacity,

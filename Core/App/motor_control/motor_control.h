@@ -5,6 +5,7 @@
 #include <stddef.h>
 
 #include "err_codes.h"
+#include "n10_safety.h"
 
 /*
  * 底盘运动学分解 + 双轮速度闭环。
@@ -81,5 +82,8 @@ int motor_control_handle_text(motor_text_cmd_t cmd, const char *args, size_t len
  * stack_free_words 为电机任务的剩余栈（单位：word，越大越空闲）。
  */
 int motor_control_get_health(motor_control_health_t *out);
+
+/* 读取最近一个控制周期的 N10 碰撞安全层快照（临界区拷贝，诊断/控制台用）。 */
+int motor_control_get_safety(n10_safety_output_t *out);
 
 #endif /* MOTOR_CONTROL_H */

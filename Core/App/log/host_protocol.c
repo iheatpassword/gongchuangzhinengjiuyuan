@@ -27,10 +27,17 @@ static void put_f32(uint8_t *p, float v)
 size_t host_telemetry_pack(uint8_t *out, size_t capacity,
                            const host_telemetry_t *t)
 {
-    const bool v2 = t && t->version == HOST_TELEMETRY_VERSION;
-    const size_t required = v2 ? HOST_TELEMETRY_PAYLOAD_SIZE : HOST_TELEMETRY_V1_SIZE;
-    if (!out || !t || t->version < 1u || t->version > HOST_TELEMETRY_VERSION ||
-        capacity < required)
+    size_t required;
+
+    if (!out || !t || t->version < 1u || t->version > HOST_TELEMETRY_VERSION)
+        return 0u;
+    if (t->version == 1u)
+        required = HOST_TELEMETRY_V1_SIZE;
+    else if (t->version == 2u)
+        required = HOST_TELEMETRY_V2_SIZE;
+    else
+        required = HOST_TELEMETRY_V3_SIZE;
+    if (capacity < required)
         return 0u;
 
     out[0] = t->version;
@@ -55,11 +62,26 @@ size_t host_telemetry_pack(uint8_t *out, size_t capacity,
     put_f32(&out[48], t->yaw_deg);
     put_u16(&out[52], t->imu_age_ms);
     put_u16(&out[54], t->telemetry_drops);
-    if (v2) {
+    if (t->version >= 2u) {
         put_u16(&out[56], (uint16_t)t->yaw_target_cdeg);
         put_u16(&out[58], (uint16_t)t->yaw_error_cdeg);
         put_u16(&out[60], (uint16_t)t->yaw_cmd_mrad_s);
         put_u16(&out[62], 0u);
+    }
+    if (t->version >= 3u) {
+        out[64] = t->safety_state;
+        out[65] = t->safety_coverage_pct;
+        out[66] = t->safety_fresh_sectors;
+        out[67] = t->safety_flags;
+        put_u16(&out[68], t->safety_reason);
+        put_u16(&out[70], t->safety_nearest_mm);
+        put_u16(&out[72], (uint16_t)t->safety_nearest_angle_cdeg);
+        put_u16(&out[74], t->safety_front_mm);
+        put_u16(&out[76], t->safety_frame_age_ms);
+        put_u16(&out[78], t->safety_latch_count);
+        put_u16(&out[80], t->safety_max_latency_ms);
+        put_u32(&out[82], t->safety_last_brake_ms);
+        put_u16(&out[86], t->safety_last_brake_age_ms);
     }
     return required;
 }

@@ -34,6 +34,7 @@ static bool s_ready;
 
 static n10_parser_t s_parser;
 static n10_lidar_data_t s_latest;
+static n10_safety_t s_safety;
 static TickType_t s_last_valid_tick;
 static uint32_t s_sequence;
 static bool s_has_frame;
@@ -54,15 +55,17 @@ static uint32_t tick_span_ms(TickType_t now, TickType_t then)
 static void publish_frame(const n10_frame_t *frame)
 {
     TickType_t now = xTaskGetTickCount();
+    uint32_t now_ms = tick_to_ms(now);
     bool announce = !s_announced;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_latest.frame = *frame;
     s_latest.valid = true;
     s_latest.sequence = ++s_sequence;
-    s_latest.timestamp_ms = tick_to_ms(now);
+    s_latest.timestamp_ms = now_ms;
     s_last_valid_tick = now;
     s_has_frame = true;
+    n10_safety_on_frame(&s_safety, frame, s_sequence, now_ms);
     xSemaphoreGive(s_lock);
 
     if (announce) {
@@ -156,6 +159,13 @@ static void n10_lidar_task(void *argument)
             send_motor_command(control);
         }
 
+        /* 把解析器累计错误计数同步给安全层：READY 后计数增长记为质量异常。 */
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        n10_safety_note_parse(&s_safety, s_parser.checksum_errors,
+                              s_parser.format_errors,
+                              tick_to_ms(xTaskGetTickCount()));
+        xSemaphoreGive(s_lock);
+
         update_freshness();
     }
 }
@@ -173,6 +183,7 @@ int n10_lidar_init(void)
 
     n10_parser_init(&s_parser);
     memset(&s_latest, 0, sizeof(s_latest));
+    n10_safety_init(&s_safety, NULL, tick_to_ms(xTaskGetTickCount()));
     s_last_valid_tick = 0;
     s_sequence = 0u;
     s_has_frame = false;
@@ -309,4 +320,64 @@ uint32_t n10_lidar_stack_free_words(void)
 {
     return (s_task != NULL) ? (uint32_t)uxTaskGetStackHighWaterMark(s_task)
                             : 0u;
+}
+
+int n10_lidar_safety_step(uint32_t now_ms, const n10_safety_motion_t *motion,
+                          bool request_clear, n10_safety_output_t *out)
+{
+    if (out == NULL)
+        return ERR_INVAL;
+    if (!s_ready || s_lock == NULL) {
+        memset(out, 0, sizeof(*out));
+        out->state = N10_SAFETY_INIT;
+        out->force_stop = true;
+        out->nearest_mm = 0xFFFFu;
+        out->front_mm = 0xFFFFu;
+        out->frame_age_ms = 0xFFFFu;
+        out->last_stop_ms = 0xFFFFFFFFu;
+        out->last_stop_age_ms = 0xFFFFFFFFu;
+        return ERR_STATE;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    n10_safety_evaluate(&s_safety, now_ms, motion, request_clear, out);
+    xSemaphoreGive(s_lock);
+    return ERR_OK;
+}
+
+int n10_lidar_safety_scan(uint16_t bins[N10_SAFETY_SCAN_BINS],
+                          uint32_t now_ms, uint32_t max_age_ms)
+{
+    if (bins == NULL)
+        return ERR_INVAL;
+    if (!s_ready || s_lock == NULL)
+        return ERR_STATE;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    (void)n10_safety_scan(&s_safety, now_ms, bins, max_age_ms);
+    xSemaphoreGive(s_lock);
+    return ERR_OK;
+}
+
+int n10_lidar_safety_get_config(n10_safety_config_t *out)
+{
+    if (out == NULL)
+        return ERR_INVAL;
+    if (!s_ready || s_lock == NULL)
+        return ERR_STATE;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    *out = s_safety.cfg;
+    xSemaphoreGive(s_lock);
+    return ERR_OK;
+}
+
+int n10_lidar_safety_set_orientation(int16_t yaw_offset_cdeg, uint8_t sensor_ccw,
+                                     uint32_t now_ms)
+{
+    bool ok;
+
+    if (!s_ready || s_lock == NULL)
+        return ERR_STATE;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    ok = n10_safety_set_orientation(&s_safety, yaw_offset_cdeg, sensor_ccw, now_ms);
+    xSemaphoreGive(s_lock);
+    return ok ? ERR_OK : ERR_INVAL;
 }

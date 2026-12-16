@@ -1,4 +1,4 @@
-"""Wire protocol for USART3, firmware telemetry v2 (decoder also accepts v1).
+"""Wire protocol for USART3, firmware telemetry v3 (decoder also accepts v1/v2).
 
 This module is deliberately free of serial/OS dependencies so it can be tested
 offline. All multi-byte fields are little-endian; the checksum covers
@@ -14,7 +14,7 @@ from typing import Final
 
 SOF: Final[bytes] = b"\xAA\x55"
 DEVICE_ID: Final[int] = 0x01
-MAX_PAYLOAD: Final[int] = 64
+MAX_PAYLOAD: Final[int] = 96  # firmware uart_proto LEN limit (v3 telemetry is 88 B)
 
 CMD_VELOCITY: Final[int] = 0x01
 CMD_SERVO: Final[int] = 0x02
@@ -26,9 +26,11 @@ CMD_YAW_RELEASE: Final[int] = 0x07
 CMD_TELEMETRY: Final[int] = 0x81
 CMD_ERROR: Final[int] = 0xFF
 
-TELEMETRY_VERSION: Final[int] = 2
+TELEMETRY_VERSION: Final[int] = 3
 TELEMETRY_V1_SIZE: Final[int] = 56
-TELEMETRY_SIZE: Final[int] = 64
+TELEMETRY_V2_SIZE: Final[int] = 64
+TELEMETRY_V3_SIZE: Final[int] = 88
+TELEMETRY_SIZE: Final[int] = TELEMETRY_V3_SIZE
 TELEMETRY_HZ_DEFAULT: Final[int] = 20
 TELEMETRY_HZ_MAX: Final[int] = 50
 
@@ -39,6 +41,21 @@ MAX_V_MRAD_S: Final[int] = 3000
 MODE_DIRECT: Final[int] = 0
 MODE_YAW_HOLD: Final[int] = 1
 MODE_YAW_FAULT: Final[int] = 2
+
+# N10 collision safety layer states / reason bits (telemetry v3).
+SAFETY_STATE_INIT: Final[int] = 0
+SAFETY_STATE_READY: Final[int] = 1
+SAFETY_STATE_RISK_LATCHED: Final[int] = 2
+SAFETY_STATE_FAULT_LATCHED: Final[int] = 3
+
+SAFETY_REASON_RISK_FRONT: Final[int] = 1 << 0
+SAFETY_REASON_RISK_REAR: Final[int] = 1 << 1
+SAFETY_REASON_RISK_ROT: Final[int] = 1 << 2
+SAFETY_REASON_NO_DATA: Final[int] = 1 << 3
+SAFETY_REASON_COVERAGE: Final[int] = 1 << 4
+SAFETY_REASON_QUALITY: Final[int] = 1 << 5
+
+SAFETY_FLAG_LATCHED: Final[int] = 1 << 0
 
 # Layout (offsets in bytes):
 #  0 version u8          1 flags u16        3 mode u8
@@ -51,10 +68,17 @@ MODE_YAW_FAULT: Final[int] = 2
 # 52 imu_age_ms u16     54 telemetry_drops u16
 # v2 tail (offsets 56..63): yaw_target_cdeg i16, yaw_error_cdeg i16,
 # yaw_cmd_mrad_s i16, reserved u16.
+# v3 tail (offsets 64..87, 24 B): safety_state u8, coverage_pct u8,
+# fresh_sectors u8, safety_flags u8, reason u16, nearest_mm u16,
+# nearest_angle_cdeg i16, front_mm u16, frame_age_ms u16, latch_count u16,
+# max_latency_ms u16, last_brake_ms u32, last_brake_age_ms u16.
 _TELEMETRY_V1_STRUCT = struct.Struct("<BHBIIIIHHhhhhffhhhhfHH")
 assert _TELEMETRY_V1_STRUCT.size == TELEMETRY_V1_SIZE
-_TELEMETRY_STRUCT = struct.Struct("<BHBIIIIHHhhhhffhhhhfHHhhhH")
-assert _TELEMETRY_STRUCT.size == TELEMETRY_SIZE
+_TELEMETRY_V2_STRUCT = struct.Struct("<BHBIIIIHHhhhhffhhhhfHHhhhH")
+assert _TELEMETRY_V2_STRUCT.size == TELEMETRY_V2_SIZE
+_TELEMETRY_V3_STRUCT = struct.Struct("<BHBIIIIHHhhhhffhhhhfHHhhhH" "BBBBHHhHHHHIH")
+assert _TELEMETRY_V3_STRUCT.size == TELEMETRY_V3_SIZE
+_TELEMETRY_STRUCT = _TELEMETRY_V3_STRUCT
 
 
 class ProtocolError(ValueError):
@@ -109,6 +133,20 @@ class Telemetry:
     yaw_error_cdeg: int = 0
     yaw_cmd_mrad_s: int = 0
     reserved: int = 0
+    # v3 新字段；为兼容 v1/v2 旧日志，默认 0。
+    safety_state: int = 0
+    safety_coverage_pct: int = 0
+    safety_fresh_sectors: int = 0
+    safety_flags: int = 0
+    safety_reason: int = 0
+    safety_nearest_mm: int = 0
+    safety_nearest_angle_cdeg: int = 0
+    safety_front_mm: int = 0
+    safety_frame_age_ms: int = 0
+    safety_latch_count: int = 0
+    safety_max_latency_ms: int = 0
+    safety_last_brake_ms: int = 0
+    safety_last_brake_age_ms: int = 0
 
     @property
     def estop_latched(self) -> bool:
@@ -129,6 +167,14 @@ class Telemetry:
     @property
     def reset_by_watchdog(self) -> bool:
         return bool(self.flags & TelemetryFlags.RESET_WATCHDOG)
+
+    @property
+    def safety_latched(self) -> bool:
+        return self.safety_state in (SAFETY_STATE_RISK_LATCHED, SAFETY_STATE_FAULT_LATCHED)
+
+    @property
+    def safety_ready(self) -> bool:
+        return self.safety_state == SAFETY_STATE_READY
 
     def as_dict(self) -> dict[str, object]:
         row = asdict(self)
@@ -242,11 +288,26 @@ def telemetry_frame(status: Telemetry) -> bytes:
         status.yaw_error_cdeg,
         status.yaw_cmd_mrad_s,
         status.reserved,
+        status.safety_state,
+        status.safety_coverage_pct,
+        status.safety_fresh_sectors,
+        status.safety_flags,
+        status.safety_reason,
+        status.safety_nearest_mm,
+        status.safety_nearest_angle_cdeg,
+        status.safety_front_mm,
+        status.safety_frame_age_ms,
+        status.safety_latch_count,
+        status.safety_max_latency_ms,
+        status.safety_last_brake_ms,
+        status.safety_last_brake_age_ms,
     )
     if status.version == 1:
         return encode_frame(CMD_TELEMETRY, _TELEMETRY_V1_STRUCT.pack(*values[:22]))
+    if status.version == 2:
+        return encode_frame(CMD_TELEMETRY, _TELEMETRY_V2_STRUCT.pack(*values[:26]))
     if status.version == TELEMETRY_VERSION:
-        return encode_frame(CMD_TELEMETRY, _TELEMETRY_STRUCT.pack(*values))
+        return encode_frame(CMD_TELEMETRY, _TELEMETRY_V3_STRUCT.pack(*values))
     raise ValueError(f"unsupported telemetry version {status.version}")
 
 
@@ -260,11 +321,16 @@ def decode_telemetry(payload: bytes) -> Telemetry:
         if len(payload) != TELEMETRY_V1_SIZE:
             raise ProtocolError(f"telemetry v1 payload is {len(payload)} bytes, expected {TELEMETRY_V1_SIZE}")
         values = list(_TELEMETRY_V1_STRUCT.unpack(payload))
-        values.extend((0, 0, 0, 0))
+        values.extend([0] * (39 - len(values)))
+    elif version == 2:
+        if len(payload) != TELEMETRY_V2_SIZE:
+            raise ProtocolError(f"telemetry v2 payload is {len(payload)} bytes, expected {TELEMETRY_V2_SIZE}")
+        values = list(_TELEMETRY_V2_STRUCT.unpack(payload))
+        values.extend([0] * (39 - len(values)))
     elif version == TELEMETRY_VERSION:
-        if len(payload) != TELEMETRY_SIZE:
-            raise ProtocolError(f"telemetry v2 payload is {len(payload)} bytes, expected {TELEMETRY_SIZE}")
-        values = list(_TELEMETRY_STRUCT.unpack(payload))
+        if len(payload) != TELEMETRY_V3_SIZE:
+            raise ProtocolError(f"telemetry v3 payload is {len(payload)} bytes, expected {TELEMETRY_V3_SIZE}")
+        values = list(_TELEMETRY_V3_STRUCT.unpack(payload))
     else:
         raise ProtocolError(f"unsupported telemetry version {version}")
     values[1] = TelemetryFlags(values[1])

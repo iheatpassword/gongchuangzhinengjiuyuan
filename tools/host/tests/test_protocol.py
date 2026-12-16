@@ -10,6 +10,7 @@ from gc_host.protocol import (
     CMD_TELEMETRY_CFG,
     CMD_VELOCITY,
     FrameParser,
+    MAX_PAYLOAD,
     ProtocolError,
     Telemetry,
     TelemetryFlags,
@@ -77,7 +78,7 @@ class FrameEncodingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             set_telemetry_hz_frame(51)
         with self.assertRaises(ValueError):
-            encode_frame(1, bytes(65))
+            encode_frame(1, bytes(MAX_PAYLOAD + 1))
         with self.assertRaises(ValueError):
             encode_frame(256)
         with self.assertRaises(ValueError):
@@ -201,6 +202,90 @@ class TelemetryTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             decode_telemetry(bytes(payload))
 
+    def test_v3_safety_telemetry_roundtrip(self) -> None:
+        status = Telemetry(
+            version=3, flags=TelemetryFlags.CMD_FRESH | TelemetryFlags.IMU_VALID,
+            mode=0, sequence=123456, uptime_ms=987654, estop_count=0, ctrl_overruns=2,
+            ctrl_max_late_ms=3, telemetry_hz=20, cmd_v_mm_s=200, cmd_w_mrad_s=0,
+            meas_v_mm_s=198, meas_w_mrad_s=-2, meas_rpm_left=80.1, meas_rpm_right=80.4,
+            target_rpm_left=81, target_rpm_right=81, duty_left=250, duty_right=252,
+            yaw_deg=10.5, imu_age_ms=4, telemetry_drops=0,
+            yaw_target_cdeg=0, yaw_error_cdeg=0, yaw_cmd_mrad_s=0, reserved=0,
+            safety_state=3, safety_coverage_pct=100, safety_fresh_sectors=72,
+            safety_flags=1, safety_reason=0x0038, safety_nearest_mm=432,
+            safety_nearest_angle_cdeg=-2250, safety_front_mm=432,
+            safety_frame_age_ms=7, safety_latch_count=5, safety_max_latency_ms=19,
+            safety_last_brake_ms=987000, safety_last_brake_age_ms=654,
+        )
+        frame = telemetry_frame(status)
+        self.assertEqual(len(frame), 94)
+        self.assertEqual(frame[4], 88)
+        self.assertEqual(frame[5], 3)
+        decoded = decode_telemetry(frame[5:-1])
+        self.assertEqual(decoded.version, 3)
+        self.assertEqual(decoded.sequence, status.sequence)
+        self.assertEqual(decoded.meas_v_mm_s, status.meas_v_mm_s)
+        for name in (
+            "safety_state", "safety_coverage_pct", "safety_fresh_sectors",
+            "safety_flags", "safety_reason", "safety_nearest_mm",
+            "safety_nearest_angle_cdeg", "safety_front_mm", "safety_frame_age_ms",
+            "safety_latch_count", "safety_max_latency_ms", "safety_last_brake_ms",
+            "safety_last_brake_age_ms",
+        ):
+            self.assertEqual(getattr(decoded, name), getattr(status, name), name)
+        self.assertTrue(decoded.safety_latched)
+        self.assertFalse(decoded.safety_ready)
+        self.assertEqual(decoded.safety_reason, 0x0038)
+        self.assertEqual(decoded.safety_nearest_angle_cdeg, -2250)
+        self.assertEqual(decoded.safety_last_brake_ms, 987000)
+        self.assertEqual(decoded.safety_last_brake_age_ms, 654)
+
+        # v1/v2 frames still decode and default the v3 tail to zero.
+        old = telemetry_frame(Telemetry(
+            version=2, flags=TelemetryFlags(0), mode=0, sequence=1, uptime_ms=2,
+            estop_count=0, ctrl_overruns=0, ctrl_max_late_ms=0, telemetry_hz=20,
+            cmd_v_mm_s=0, cmd_w_mrad_s=0, meas_v_mm_s=0, meas_w_mrad_s=0,
+            meas_rpm_left=0.0, meas_rpm_right=0.0, target_rpm_left=0,
+            target_rpm_right=0, duty_left=0, duty_right=0, yaw_deg=0.0,
+            imu_age_ms=0, telemetry_drops=0,
+        ))
+        self.assertEqual(len(old), 70)
+        decoded_old = decode_telemetry(old[5:-1])
+        self.assertEqual(decoded_old.version, 2)
+        self.assertEqual(decoded_old.safety_state, 0)
+        self.assertEqual(decoded_old.safety_nearest_mm, 0)
+        self.assertFalse(decoded_old.safety_latched)
+
+        # v3 payload must be exactly 88 bytes; v2 length with v3 version fails.
+        with self.assertRaises(ProtocolError):
+            decode_telemetry(bytes([3]) + bytes(86))
+
+    def test_v3_bad_length_rejected(self) -> None:
+        payload = bytearray(88)
+        payload[0] = 3
+        with self.assertRaises(ProtocolError):
+            decode_telemetry(bytes(payload[:64]))
+        with self.assertRaises(ProtocolError):
+            decode_telemetry(bytes(payload + b"\x00"))
+
+    def test_stream_parser_accepts_frame_larger_than_old_64(self) -> None:
+        status = Telemetry(
+            version=3, flags=TelemetryFlags(0), mode=0, sequence=1, uptime_ms=1,
+            estop_count=0, ctrl_overruns=0, ctrl_max_late_ms=0, telemetry_hz=20,
+            cmd_v_mm_s=0, cmd_w_mrad_s=0, meas_v_mm_s=0, meas_w_mrad_s=0,
+            meas_rpm_left=0.0, meas_rpm_right=0.0, target_rpm_left=0,
+            target_rpm_right=0, duty_left=0, duty_right=0, yaw_deg=0.0,
+            imu_age_ms=0, telemetry_drops=0,
+        )
+        frame = telemetry_frame(status)
+        parser = FrameParser()
+        frames = parser.feed(frame[:-1]) + parser.feed(frame[-1:])
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0].cmd, CMD_TELEMETRY)
+        self.assertEqual(len(frames[0].payload), 88)
+        self.assertEqual(parser.crc_errors, 0)
+        self.assertEqual(parser.length_errors, 0)
+
 
 class StreamParserTests(unittest.TestCase):
     def test_fragmented_and_concatenated_frames(self) -> None:
@@ -237,7 +322,7 @@ class StreamParserTests(unittest.TestCase):
 
     def test_invalid_length_byte_resyncs(self) -> None:
         parser = FrameParser()
-        bogus = bytes((0xAA, 0x55, 0x01, 0x01, 65))
+        bogus = bytes((0xAA, 0x55, 0x01, 0x01, MAX_PAYLOAD + 1))
         self.assertEqual(parser.feed(bogus), [])
         self.assertEqual(parser.length_errors, 1)
         frames = parser.feed(velocity_frame(0, 0))

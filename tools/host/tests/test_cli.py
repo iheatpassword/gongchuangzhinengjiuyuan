@@ -192,7 +192,9 @@ class CliTests(unittest.TestCase):
         # start=100.0; first loop=100.0; pause query=100.001; next loop was
         # descheduled until 100.30 (>250ms), so it must not send another target.
         with patch("gc_host.cli._open_serial", return_value=port), \
-             patch("gc_host.cli._wait_live_telemetry", return_value=types.SimpleNamespace(estop_latched=False)), \
+             patch("gc_host.cli._wait_live_telemetry", return_value=types.SimpleNamespace(
+                 estop_latched=False, version=3, safety_state=1, safety_reason=0,
+                 safety_coverage_pct=100, safety_frame_age_ms=1)), \
              patch("gc_host.cli.time.monotonic", side_effect=[100.0, 100.0, 100.001, 100.3]), \
              patch("gc_host.cli.time.sleep", lambda _dt: None), \
              redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()):
@@ -201,6 +203,26 @@ class CliTests(unittest.TestCase):
         self.assertIn("exceeded --max-loop-gap", str(cm.exception))
         self.assertEqual(port.writes, [set_telemetry_hz_frame(20), velocity_frame(100, 0)] + [estop_frame()] * 3)
         self.assertIn("ESTOP sent", err.getvalue())
+
+    def test_step_refuses_when_n10_safety_not_ready(self) -> None:
+        port = FakeSerial()
+        args = types.SimpleNamespace(
+            port="COM_TEST", baud=115200, v=100, w=0, pre=0.0, on=1.0, post=0.0,
+            rate=20.0, hz=20, startup_timeout=1.0, csv=None, yaw_hold_cdeg=None,
+            max_loop_gap=0.25,
+        )
+        not_ready = types.SimpleNamespace(
+            estop_latched=False, version=3, safety_state=0, safety_reason=0,
+            safety_coverage_pct=40, safety_frame_age_ms=3,
+        )
+        with patch("gc_host.cli._open_serial", return_value=port), \
+             patch("gc_host.cli._wait_live_telemetry", return_value=not_ready), \
+             redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()):
+            code = _cmd_step(args)
+        self.assertEqual(code, 5)
+        self.assertIn("refusing to move", err.getvalue())
+        self.assertEqual(port.writes, [set_telemetry_hz_frame(20)] + [velocity_frame(0, 0)] * 3)
+        self.assertTrue(port.closed)
 
 
 if __name__ == "__main__":

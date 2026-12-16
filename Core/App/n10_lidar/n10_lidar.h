@@ -15,6 +15,7 @@
 
 #include "err_codes.h"
 #include "n10_protocol.h"
+#include "n10_safety.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -66,5 +67,29 @@ int n10_lidar_request_motor(bool run);
 
 /* n10 任务剩余栈（word），供诊断。 */
 uint32_t n10_lidar_stack_free_words(void);
+
+/* ------------------------------------------------------------------ */
+/* 碰撞安全层（n10_safety 核心 + 本模块内的互斥保护实例）                */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 由 motor 任务每个控制周期调用：取最新的扇区图/帧龄/解析质量，按本周期
+ * 运动需求做碰撞预测并更新锁存状态。request_clear=true 表示请求解除安全锁存
+ * （仅当传感器重新健康、覆盖完整且 motion 已静止时接受）。返回 ERR_STATE 表示
+ * 模块未初始化；此时调用方应按不安全处理。
+ */
+int n10_lidar_safety_step(uint32_t now_ms, const n10_safety_motion_t *motion,
+                          bool request_clear, n10_safety_output_t *out);
+
+/* 标定/诊断：车体坐标每 30° 一格的最小距离，max_age_ms 外输出 0xFFFF。 */
+int n10_lidar_safety_scan(uint16_t bins[N10_SAFETY_SCAN_BINS],
+                          uint32_t now_ms, uint32_t max_age_ms);
+
+/* 读取当前生效的安全配置（几何/安装角等）。 */
+int n10_lidar_safety_get_config(n10_safety_config_t *out);
+
+/* 标定用：修改安装角映射（RAM，掉电恢复源码默认）；成功后需重新取得完整覆盖。 */
+int n10_lidar_safety_set_orientation(int16_t yaw_offset_cdeg, uint8_t sensor_ccw,
+                                     uint32_t now_ms);
 
 #endif /* N10_LIDAR_H */

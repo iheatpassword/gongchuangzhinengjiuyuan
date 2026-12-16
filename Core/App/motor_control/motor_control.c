@@ -5,6 +5,7 @@
 #include "log/host_protocol.h"
 #include "motor_servo.h"
 #include "motors.h"
+#include "n10_lidar.h"
 #include "pid.h"
 #include "storage.h"
 #include "tim.h"
@@ -228,6 +229,10 @@ static float heading_ref_yaw_deg;      /* 使能瞬间的原始 yaw */
 static float heading_target_ccw_deg;   /* 相对基准期望的CCW转角逐度 */
 static float heading_integral_rad_s;
 static float heading_last_error_deg;
+
+/* N10 碰撞安全层状态（仅 motor 任务写；get_safety 临界区拷贝）。 */
+static n10_safety_output_t safety_snapshot;
+static uint8_t safety_state_cache = N10_SAFETY_INIT;
 
 /* ------------------------------------------------------------------ */
 /* 参数                                                                */
@@ -596,11 +601,25 @@ static void apply_estop(TickType_t now)
     }
 }
 
+static void measured_motion(float *v_mps, float *w_rps)
+{
+    const float vl = wheel_l.meas * PI_F * WHEEL_D_M / 60.0f;
+    const float vr = wheel_r.meas * PI_F * WHEEL_D_M / 60.0f;
+
+    if (v_mps)
+        *v_mps = (vl + vr) * 0.5f;
+    if (w_rps)
+        *w_rps = (vr - vl) / TRACK_M;
+}
+
 static void apply_clear(TickType_t now)
 {
     motor_cmd_t discarded;
+    const bool estop_active = estop_latched;
+    const bool safety_active = (safety_state_cache == N10_SAFETY_RISK_LATCHED ||
+                                safety_state_cache == N10_SAFETY_FAULT_LATCHED);
 
-    if (!estop_latched) {
+    if (!estop_active && !safety_active) {
         (void)app_log_text("estop", "ALREADY_CLEAR");
         return;
     }
@@ -610,13 +629,34 @@ static void apply_clear(TickType_t now)
     }
 
     /*
+     * 安全层锁存：只有传感器重新健康、覆盖完整且车已静止时才接受解除。
+     * 解除成功不会恢复旧速度；下面统一清空队列并要求上位机重新发 0x01。
+     */
+    if (safety_active) {
+        n10_safety_motion_t motion = { 0.0f, 0.0f, 0.0f, 0.0f };
+        n10_safety_output_t so;
+        int rc;
+
+        measured_motion(&motion.v_meas_mps, &motion.w_meas_rps);
+        rc = n10_lidar_safety_step(ticks_to_ms(now), &motion, true, &so);
+        if (rc == ERR_OK)
+            safety_snapshot = so;
+        if (rc != ERR_OK || so.state != N10_SAFETY_READY) {
+            (void)app_log_text("estop", "CLEAR_REJECT");
+            return;
+        }
+        safety_state_cache = so.state;
+    }
+
+    /*
      * 解除时丢弃此前积压的运动/配置命令。新速度必须在解除生效之后重新发送，
      * 这样急停前的指令绝不会在解除后“复活”。
      */
     while (xQueueReceive(cmd_queue, &discarded, 0) == pdTRUE) {
     }
     heading_invalidate_velocity(now);
-    estop_latched = false;
+    if (estop_active)
+        estop_latched = false;
     (void)app_log_text("estop", "CLEARED");
 }
 
@@ -658,8 +698,9 @@ static void process_motor_commands(TickType_t now)
     while (xQueueReceive(cmd_queue, &command, 0) == pdTRUE) {
         switch (command.kind) {
         case MOTOR_CMD_VELOCITY:
-            /* 锁存/航向IMU故障期间不接收新速度；解除后必须重新发送。 */
-            if (!estop_latched && heading_mode != HOST_MODE_YAW_FAULT) {
+            /* 急停/安全层锁存/安全层未就绪/航向IMU故障期间不接收新速度。 */
+            if (!estop_latched && safety_state_cache == N10_SAFETY_READY &&
+                heading_mode != HOST_MODE_YAW_FAULT) {
                 cmd = command.u.vel;
                 cmd_received = true;
             }
@@ -699,7 +740,7 @@ static void process_motor_commands(TickType_t now)
             break;
 
         case MOTOR_CMD_YAW_HOLD:
-            if (!estop_latched)
+            if (!estop_latched && safety_state_cache == N10_SAFETY_READY)
                 heading_apply_hold(now, (float)command.u.yaw_delta_cdeg / 100.0f);
             break;
 
@@ -844,6 +885,24 @@ static void telemetry_service(TickType_t now, float v, float w, bool fresh)
                               ? clamp_i16(w * 1000.0f)
                               : 0,
         .reserved = 0u,
+        .safety_state = safety_snapshot.state,
+        .safety_coverage_pct = safety_snapshot.coverage_pct,
+        .safety_fresh_sectors = safety_snapshot.fresh_sectors,
+        .safety_flags = (safety_snapshot.state == N10_SAFETY_RISK_LATCHED ||
+                         safety_snapshot.state == N10_SAFETY_FAULT_LATCHED)
+                            ? 1u
+                            : 0u,
+        .safety_reason = safety_snapshot.reason,
+        .safety_nearest_mm = safety_snapshot.nearest_mm,
+        .safety_nearest_angle_cdeg = safety_snapshot.nearest_angle_cdeg,
+        .safety_front_mm = safety_snapshot.front_mm,
+        .safety_frame_age_ms = safety_snapshot.frame_age_ms,
+        .safety_latch_count = safety_snapshot.latch_count,
+        .safety_max_latency_ms = safety_snapshot.max_latency_ms,
+        .safety_last_brake_ms = safety_snapshot.last_stop_ms,
+        .safety_last_brake_age_ms = (uint16_t)(safety_snapshot.last_stop_age_ms > 0xFFFFu
+                                                   ? 0xFFFFu
+                                                   : safety_snapshot.last_stop_age_ms),
     };
 
     size_t payload_len = host_telemetry_pack(payload, sizeof(payload), &status);
@@ -926,6 +985,65 @@ static void motor_control_task(void *argument)
 
         wheel_sample(&wheel_l);
         wheel_sample(&wheel_r);
+
+        /*
+         * N10 碰撞安全层：每个控制周期用最新的扇区图 + 本周期实际运动需求
+         * （含航向外环输出）和编码器实测速度做碰撞预测。RISK/FAULT 一经成立
+         * 立即绕过斜坡强制刹车并锁存；INIT（未取得完整覆盖）也禁止运动。
+         */
+        {
+            n10_safety_motion_t motion = { 0.0f, 0.0f, 0.0f, 0.0f };
+            n10_safety_output_t so;
+            int rc;
+
+            motion.v_cmd_mps = fresh ? v : 0.0f;
+            motion.w_cmd_rps = fresh ? w : 0.0f;
+            measured_motion(&motion.v_meas_mps, &motion.w_meas_rps);
+            rc = n10_lidar_safety_step(ticks_to_ms(now), &motion, false, &so);
+            if (rc != ERR_OK) {
+                /* 安全模块不可用按故障锁存处理（fail-safe）。 */
+                memset(&so, 0, sizeof(so));
+                so.state = N10_SAFETY_FAULT_LATCHED;
+                so.reason = N10_SAFETY_REASON_NO_DATA;
+                so.force_stop = true;
+                so.nearest_mm = 0xFFFFu;
+                so.front_mm = 0xFFFFu;
+                so.frame_age_ms = 0xFFFFu;
+                so.last_stop_ms = ticks_to_ms(now);
+                so.last_stop_age_ms = 0u;
+            }
+            safety_snapshot = so;
+
+            if (so.force_stop) {
+                if (safety_state_cache != so.state) {
+                    const uint32_t code = (uint32_t)so.reason;
+                    (void)app_log_text("safe", so.state == N10_SAFETY_RISK_LATCHED
+                                                  ? "RISK_LATCHED"
+                                                  : "FAULT_LATCHED");
+                    (void)app_log_u32("safe_reason", &code, 1u);
+                }
+                safety_state_cache = so.state;
+                heading_mode = HOST_MODE_DIRECT;
+                heading_integral_rad_s = 0.0f;
+                heading_target_ccw_deg = 0.0f;
+                heading_last_error_deg = 0.0f;
+                heading_invalidate_velocity(now);
+                fresh = false;
+                v = 0.0f;
+                w = 0.0f;
+                wheel_force_stop(&wheel_l);
+                wheel_force_stop(&wheel_r);
+            } else {
+                safety_state_cache = so.state;
+                if (so.state != N10_SAFETY_READY &&
+                    (fresh || v != 0.0f || w != 0.0f)) {
+                    heading_invalidate_velocity(now);
+                    fresh = false;
+                    v = 0.0f;
+                    w = 0.0f;
+                }
+            }
+        }
 
         service_store_request(now);
 
@@ -1175,5 +1293,17 @@ int motor_control_get_health(motor_control_health_t *out)
     taskEXIT_CRITICAL();
 
     out->stack_free_words = (uint32_t)uxTaskGetStackHighWaterMark(motor_task_handle);
+    return ERR_OK;
+}
+
+int motor_control_get_safety(n10_safety_output_t *out)
+{
+    if (!out)
+        return ERR_INVAL;
+    if (!motor_task_handle)
+        return ERR_STATE;
+    taskENTER_CRITICAL();
+    *out = safety_snapshot;
+    taskEXIT_CRITICAL();
     return ERR_OK;
 }
