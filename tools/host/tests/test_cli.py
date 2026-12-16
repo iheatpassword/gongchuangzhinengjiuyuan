@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
-from gc_host.cli import _cmd_drive, _wait_live_telemetry, build_parser
+from gc_host.cli import _cmd_drive, _cmd_step, _wait_live_telemetry, build_parser
 from gc_host.protocol import (
     CMD_TELEMETRY_CFG,
     FrameParser,
@@ -165,6 +165,42 @@ class CliTests(unittest.TestCase):
 
         got = _wait_live_telemetry(SilentSerial(), FrameParser(), 0.01, 50)
         self.assertIsNone(got)
+
+    def test_step_host_pause_latches_estop_instead_of_resuming_motion(self) -> None:
+        class StallPort:
+            in_waiting = 0
+
+            def __init__(self) -> None:
+                self.writes: list[bytes] = []
+
+            def write(self, data: bytes) -> int:
+                self.writes.append(data)
+                return len(data)
+
+            def read(self, size: int = 0) -> bytes:
+                return b""
+
+            def close(self) -> None:
+                pass
+
+        port = StallPort()
+        args = types.SimpleNamespace(
+            port="COM_TEST", baud=115200, v=100, w=0, pre=0.0, on=1.0, post=0.0,
+            rate=20.0, hz=20, startup_timeout=1.0, csv=None, yaw_hold_cdeg=None,
+            max_loop_gap=0.25,
+        )
+        # start=100.0; first loop=100.0; pause query=100.001; next loop was
+        # descheduled until 100.30 (>250ms), so it must not send another target.
+        with patch("gc_host.cli._open_serial", return_value=port), \
+             patch("gc_host.cli._wait_live_telemetry", return_value=types.SimpleNamespace(estop_latched=False)), \
+             patch("gc_host.cli.time.monotonic", side_effect=[100.0, 100.0, 100.001, 100.3]), \
+             patch("gc_host.cli.time.sleep", lambda _dt: None), \
+             redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError) as cm:
+                _cmd_step(args)
+        self.assertIn("exceeded --max-loop-gap", str(cm.exception))
+        self.assertEqual(port.writes, [set_telemetry_hz_frame(20), velocity_frame(100, 0)] + [estop_frame()] * 3)
+        self.assertIn("ESTOP sent", err.getvalue())
 
 
 if __name__ == "__main__":

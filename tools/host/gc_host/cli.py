@@ -371,10 +371,19 @@ def _cmd_step(args) -> int:
         period = 1.0 / args.rate
         start = time.monotonic()
         next_send = start
+        last_loop = start
         phase_index = 0
         phase_end = start + phases[0][1]
         while True:
             now = time.monotonic()
+            # If the host itself was descheduled for longer than the firmware
+            # link timeout, do not silently resume a ground run on wake-up.
+            # Abort and latch E-stop instead; a human must re-arm explicitly.
+            if now - last_loop > args.max_loop_gap:
+                raise RuntimeError(
+                    f"host pause {now - last_loop:.3f}s exceeded --max-loop-gap; aborting for safety"
+                )
+            last_loop = now
             elapsed = now - start
             if elapsed >= total:
                 break
@@ -535,6 +544,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--csv", help="write synchronized telemetry samples to this CSV")
     p.add_argument("--yaw-hold-cdeg", type=int, default=None,
                    help="enable 0x06 relative heading hold (CCW/left +, 0.01deg); w must stay 0")
+    p.add_argument("--max-loop-gap", type=float, default=0.25,
+                   help="latch E-stop if the host loop stalls longer than this many seconds")
     p.set_defaults(func=_cmd_step)
 
     p = sub.add_parser("estop", help="send latched software E-stop")

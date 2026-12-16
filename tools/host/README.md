@@ -41,6 +41,7 @@ python -m gc_host clear --port COM7
 - `monitor` 默认连续运行、3 s 无有效遥测退出码 2；`--every N` 降屏显频率但 CSV 写所有帧。CSV 每一行对应一个遥测快照、含 flags 原始整数值。
 - `step` 必须先收到实时遥测且未锁存才允许运动（无遥测退出2、锁存退出3）；正常结束发零速；异常/Ctrl-C发急停。`--hz` 默认50，**当前WCH链路建议用 `--hz 20 --rate 20`**（20Hz下10s实测连续无缺帧；50Hz一次手转/轮动压测中出现丢帧/CRC错/乱序，未确认是WCH驱动还是接线扰动，不要默认50Hz）。CSV列增加 `host_time_s,phase,command_v_mm_s,command_w_mrad_s`；phase 为 `pre/on/post`。
 - `step --yaw-hold-cdeg <±18000>`（可选，B1）：先发0x06并等遥测确认mode=1且target相等，才允许开始0x01阶跃；`--w`必须0。CSV多一列`yaw_hold_cdeg`，可直接观察`yaw_target_cdeg/yaw_error_cdeg/yaw_cmd_mrad_s/mode`；正常结束时先发零速再发0x07释放，异常发急停（自动退出航向）。如果运行中看到mode=2会拒绝继续控制。WCH建议同时`--rate 20 --hz 20`，不要把它用于未获准的落地高速试验。
+- `step --max-loop-gap`（默认0.25s）：主机控制循环若被调度停顿超过此时间，立即中止、发送锁存急停并抛出错误，不会在恢复后继续速度阶段；这是为防止固件300ms失联保护已把车刹停、主机醒来又自动续跑。CSV的`host_time_s`是主机收到遥测的时刻，WCH可能延迟批量交付，不能用它判断车何时动；请用遥测`uptime_ms/cmd_*/target_rpm_{left,right}`。
 - `clear` 同样等实时遥测确认解锁，避免把旧缓存当回执。`estop` 是一发式，不读回执；用 `monitor` 或 `clear` 的遥测确认；`clear` 超时退出1（仍锁存/仍在动/遥测没回）。
 - `--port`：`monitor/drive/step/estop/clear` 是接到 USART3 的适配器口；**当前实际用 WCH USB串口 COM18**（用户换线后HORCO COM19不在位）；`console` 用HORCO USART1 **COM30**。当前链路实测见 §6.2。pyserial可装在 `tools/host/.deps`（已忽略），运行时PYTHONPATH含它和`tools/host`。
 
@@ -88,7 +89,7 @@ python -m gc_host clear --port COM7
 
 ## 4. 上行遥测 0x81（板 → PC）
 
-**B1起固件默认发 v2：`DEV=01, CMD=0x81, LEN=64, payload v2`**。每帧线上70 B（含6 B开销）；20 Hz约1400 B/s，50 Hz约3500 B/s。解码器仍兼容旧 v1 LEN=56/62B，用于重放已有CSV/bin。UART3发送从motor异步入队；`telemetry_drops`（饱和u16）和`stat ctrl_stats/uart3`可查失败。Python测试共25项。
+**B1起固件默认发 v2：`DEV=01, CMD=0x81, LEN=64, payload v2`**。每帧线上70 B（含6 B开销）；20 Hz约1400 B/s，50 Hz约3500 B/s。解码器仍兼容旧 v1 LEN=56/62B，用于重放已有CSV/bin。UART3发送从motor异步入队；`telemetry_drops`（饱和u16）和`stat ctrl_stats/uart3`可查失败。Python测试共26项。
 
 v2 长度固定64（v1=56不识别扩展字段）。version错误或长度不符报 `ProtocolError`。字段偏移：
 
@@ -153,7 +154,7 @@ cd tools/host
 python -m unittest discover -s tests -v
 ```
 
-当前 **25 项**：旧文档示例帧仍逐字节一致、CRC、新帧、全字段遥测黄金向量、range 校验、粘包/拆包/坏 CRC/坏长度重同步、CLI 正常结束零速与中断发急停、WCH成批缓存的频率握手/标记未确认超时、`gc_host.analyze` 的已知阶跃指标/缺失帧检测/未收敛不掩盖/航向误差汇总/编码器运动学积分/WCH延迟交付按固件cmd与uptime切分，以及B1 `0x06/0x07` 黄金帧与v2遥测/旧v1兼容解码。串口实收需 pyserial + 实际 USART3 适配器；离线测试不需要硬件。
+当前 **26 项**：旧文档示例帧仍逐字节一致、CRC、新帧、全字段遥测黄金向量、range 校验、粘包/拆包/坏 CRC/坏长度重同步、CLI 正常结束零速与中断发急停、主机循环停顿>max-loop-gap时锁存急停不续跑、WCH成批缓存的频率握手/标记未确认超时、`gc_host.analyze` 的已知阶跃指标/缺失帧检测/未收敛不掩盖/航向误差汇总/编码器运动学积分/WCH延迟交付按固件cmd与uptime切分，以及B1 `0x06/0x07` 黄金帧与v2遥测/旧v1兼容解码。串口实收需 pyserial + 实际 USART3 适配器；离线测试不需要硬件。
 
 `gc_host.analyze` **以固件遥测 `cmd_v_mm_s/cmd_w_mrad_s` 非零的样本作为实际驱动窗口，时间用固件 `uptime_ms`**，不依赖host侧`phase/host_time_s`（WCH可能主机卡顿几秒后批量交付旧时段遥测，host时间会把驱动中段误标为post）。除轮速指标外还输出 `kinematics`：编码器积分左右轮距离、差值、驱动窗口距离、yaw总变化与驱动窗口变化（打滑不可由编码器观测）。出现 mode=1时还会附加 `heading`：模式计数、目标、全段/稳态 yaw 误差均值与标准差、最大绝对误差、外环角速度输出均值/范围、饱和样本数。它只分析已记录 CSV，不在线闭环控制。零速保持实验（无任何非零命令）因无速度阶跃会报 `no nonzero effective cmd in telemetry`，请不要把该报错当控制故障。
 
