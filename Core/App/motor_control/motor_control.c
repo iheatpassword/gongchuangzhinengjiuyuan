@@ -97,6 +97,7 @@
 #define HEADING_TURN_DONE_DWELL_MS    600u
 #define HEADING_TURN_TIMEOUT_MS       12000u
 #define HEADING_TURN_KD_RAD_S_PER_DEG_S 0.004f  /* original in-place damping; mode1 keeps .012 */
+#define HEADING_TURN_W_MAX_RAD_S         1.00f   /* after coupling repair: 90deg was 3.68s to band at .80 */
 
 /* 参数记录版本：改结构体布局时要 +1。 */
 #define PARAMS_VERSION     0x4D01u
@@ -1188,8 +1189,11 @@ static void motor_control_task(void *argument)
                 const float error = wrap_deg_180(heading_target_ccw_deg - turned_ccw);
                 /* Synthetic v only to open the F1 envelope to w_max: the
                  * actual v used for wheel mixing below is forced to zero. */
-                const float v_authority = heading_cfg.w_max_rad_s * TRACK_M * 0.5f +
-                                         heading_cfg.v_inner_min_mps + 0.001f;
+                heading_config_t turn_cfg = heading_cfg;
+                turn_cfg.kd_rad_s_per_deg_s = HEADING_TURN_KD_RAD_S_PER_DEG_S;
+                turn_cfg.w_max_rad_s = HEADING_TURN_W_MAX_RAD_S;
+                const float v_authority = turn_cfg.w_max_rad_s * TRACK_M * 0.5f +
+                                         turn_cfg.v_inner_min_mps + 0.001f;
                 heading_turn_ticks++;
                 if (fabsf(error) <= HEADING_TURN_DONE_BAND_DEG)
                     heading_turn_in_band++;
@@ -1221,8 +1225,6 @@ static void motor_control_task(void *argument)
                     w = 0.0f;
                     (void)app_log_text("yawturn", "TIMEOUT");
                 } else {
-                    heading_config_t turn_cfg = heading_cfg;
-                    turn_cfg.kd_rad_s_per_deg_s = HEADING_TURN_KD_RAD_S_PER_DEG_S;
                     w = heading_update(&heading_state, &turn_cfg, true, v_authority,
                                        error, imu.timestamp_ms);
                     v = 0.0f;
