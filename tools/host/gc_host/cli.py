@@ -422,8 +422,14 @@ def _cmd_step(args) -> int:
                 phase_end += phases[phase_index][1]
                 next_send = now  # send the new phase's command immediately
             phase, _, v, w = phases[phase_index]
+            v_send = v
+            v_ramp = getattr(args, "v_ramp", 0.0)
+            if phase == "on" and v_ramp > 0:
+                t_on = now - (start + phases[0][1])
+                frac = min(1.0, max(0.0, t_on / v_ramp))
+                v_send = int(round(v * frac))
             if now >= next_send:
-                port.write(velocity_frame(v, w))
+                port.write(velocity_frame(v_send, w))
                 frames_sent += 1
                 next_send += period
                 if next_send < now:
@@ -438,7 +444,7 @@ def _cmd_step(args) -> int:
                     row = {
                         "host_time_s": f"{elapsed:.6f}",
                         "phase": phase,
-                        "command_v_mm_s": v,
+                        "command_v_mm_s": v_send,
                         "command_w_mrad_s": w,
                         "yaw_hold_cdeg": "" if args.yaw_hold_cdeg is None else args.yaw_hold_cdeg,
                     }
@@ -584,6 +590,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="enable 0x06 relative heading hold (CCW/left +, 0.01deg); w must stay 0")
     p.add_argument("--max-loop-gap", type=float, default=0.25,
                    help="latch E-stop if the host loop stalls longer than this many seconds")
+    p.add_argument("--v-ramp", type=float, default=0.0,
+                   help="linearly ramp v from 0 to --v over this many seconds at the start of 'on'")
     p.set_defaults(func=_cmd_step)
 
     p = sub.add_parser("estop", help="send latched software E-stop")
