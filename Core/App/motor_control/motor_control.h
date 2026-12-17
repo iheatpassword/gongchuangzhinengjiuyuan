@@ -20,6 +20,7 @@
  *   store:<0|1|2>                 0=从 Flash 加载 1=保存 2=恢复默认
  *   dump[:0]                      由电机任务打印当前参数
  *   head:<kp>,<ki>,<wmax>[,<kd>]  航向外环 RAM 调参（Kd 为 yaw-rate 阻尼；不落 Flash；仅 DIRECT 且静止生效）
+ *   turn:<ccw_cdeg>               固件本地原地转向（v=0；相对当前 yaw 的 CCW 角，±18000；0x07/停止退出）
  *   stop                          锁存软件急停（等同二进制 0x03）
  *   clear                         解除急停（静止时才生效，等同 0x04）
  *
@@ -41,6 +42,7 @@ typedef enum {
     MOTOR_TEXT_STORE,
     MOTOR_TEXT_DUMP,
     MOTOR_TEXT_HEADING,
+    MOTOR_TEXT_TURN,
 } motor_text_cmd_t;
 
 typedef struct {

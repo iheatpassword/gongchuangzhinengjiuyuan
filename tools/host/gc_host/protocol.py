@@ -42,6 +42,7 @@ MAX_V_MRAD_S: Final[int] = 3000
 MODE_DIRECT: Final[int] = 0
 MODE_YAW_HOLD: Final[int] = 1
 MODE_YAW_FAULT: Final[int] = 2
+MODE_YAW_TURN: Final[int] = 3
 
 # N10 collision safety layer states / reason bits (telemetry v3).
 SAFETY_STATE_INIT: Final[int] = 0

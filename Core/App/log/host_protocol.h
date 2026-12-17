@@ -59,6 +59,7 @@
 #define HOST_MODE_DIRECT 0u
 #define HOST_MODE_YAW_HOLD 1u
 #define HOST_MODE_YAW_FAULT 2u
+#define HOST_MODE_YAW_TURN 3u  /* firmware local in-place turn (text command turn:<ccw_cdeg>) */
 
 typedef struct {
     uint8_t version;      /* 写入快照的协议版本：1、2、3 或 4 */

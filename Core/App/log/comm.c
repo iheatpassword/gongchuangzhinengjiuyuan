@@ -59,6 +59,7 @@ static int comm_handle_ff(const char *args, size_t len);
 static int comm_handle_store(const char *args, size_t len);
 static int comm_handle_dump(const char *args, size_t len);
 static int comm_handle_head(const char *args, size_t len);
+static int comm_handle_turn(const char *args, size_t len);
 static int comm_handle_stop(const char *args, size_t len);
 static int comm_handle_clear(const char *args, size_t len);
 static int comm_handle_n10(const char *args, size_t len);
@@ -76,6 +77,7 @@ static const command_entry_t commands[] = {
     {"store", comm_handle_store},
     {"dump", comm_handle_dump},
     {"head", comm_handle_head},
+    {"turn", comm_handle_turn},
     {"stop", comm_handle_stop},
     {"clear", comm_handle_clear},
     {"n10", comm_handle_n10},
@@ -310,7 +312,8 @@ static int comm_handle_help(const char *args, size_t len)
     app_log_text("help", "stat imu cal n10 dump help stop clear");
     app_log_text("help", "pid:<0|1>,<kp>,<ki>,<kd> ff:<0|1>,<kff>,<db>");
     app_log_text("help", "store:<0 load|1 save|2 default>");
-    app_log_text("help", "head:<kp>,<ki>,<wmax>  heading outer loop RAM tune (DIRECT only)");
+    app_log_text("help", "head:<kp>,<ki>,<wmax>[,<kd>]  heading RAM tune (DIRECT only)");
+    app_log_text("help", "turn:<ccw_cdeg>  firmware in-place turn from standstill (0x07 releases)");
     app_log_text("help", "bin:01=vel 02=servo 03=estop 04=clear 05=hz 06=yawhold 07=yawrel");
     app_log_text("help", "text: USART1   bin+telem: USART3");
     app_log_text("help", "n10[:stat|start|stop]  USART10 230400 8N1");
@@ -373,6 +376,11 @@ static int comm_handle_dump(const char *args, size_t len)
 static int comm_handle_head(const char *args, size_t len)
 {
     return motor_control_handle_text(MOTOR_TEXT_HEADING, args, len);
+}
+
+static int comm_handle_turn(const char *args, size_t len)
+{
+    return motor_control_handle_text(MOTOR_TEXT_TURN, args, len);
 }
 
 static int comm_handle_stop(const char *args, size_t len)

@@ -128,6 +128,7 @@ typedef enum {
     MOTOR_CMD_YAW_HOLD,
     MOTOR_CMD_YAW_RELEASE,
     MOTOR_CMD_HEADING_TUNE,
+    MOTOR_CMD_YAW_TURN,
 } motor_cmd_kind_t;
 
 typedef struct {
@@ -576,6 +577,32 @@ static void heading_apply_hold(TickType_t now, float delta_ccw_deg)
     (void)app_log_f32("yawhold", log_values, 2u);
 }
 
+/*
+ * Firmware-local in-place turn (experimental): same heading controller as
+ * 0x06 but with v=0 and a synthetic v used ONLY to obtain the full w envelope.
+ * The wheel targets then become (-w*half, +w*half) and N10 still evaluates the
+ * real rotation command.  Must be entered from standstill; 0x07 releases.
+ */
+static void heading_apply_turn(TickType_t now, float delta_ccw_deg)
+{
+    icm42688_data_t imu;
+
+    if (!heading_read_fresh_imu(now, &imu)) {
+        heading_enter_fault();
+        heading_invalidate_velocity(now);
+        (void)app_log_text("yawturn", "FAULT_NO_IMU");
+        return;
+    }
+
+    heading_ref_yaw_deg = imu.yaw;
+    heading_target_ccw_deg = delta_ccw_deg;
+    heading_state_reset(&heading_state);
+    heading_mode = HOST_MODE_YAW_TURN;
+    heading_invalidate_velocity(now);
+    const float log_values[2] = {delta_ccw_deg, imu.yaw};
+    (void)app_log_f32("yawturn", log_values, 2u);
+}
+
 static void heading_apply_release(TickType_t now)
 {
     heading_mode = HOST_MODE_DIRECT;
@@ -745,6 +772,14 @@ static void process_motor_commands(TickType_t now)
                 heading_apply_hold(now, (float)command.u.yaw_delta_cdeg / 100.0f);
             break;
 
+        case MOTOR_CMD_YAW_TURN:
+            if (!estop_latched && safety_state_cache == N10_SAFETY_READY &&
+                chassis_stopped())
+                heading_apply_turn(now, (float)command.u.yaw_delta_cdeg / 100.0f);
+            else
+                (void)app_log_text("yawturn", "REJECT");
+            break;
+
         case MOTOR_CMD_YAW_RELEASE:
             if (!estop_latched)
                 heading_apply_release(now);
@@ -897,7 +932,8 @@ static void telemetry_service(TickType_t now, float v, float w, bool fresh)
                                           : telemetry_tx_drops),
         .yaw_target_cdeg = clamp_i16(heading_target_ccw_deg * 100.0f),
         .yaw_error_cdeg = clamp_i16(heading_state.error_deg * 100.0f),
-        .yaw_cmd_mrad_s = heading_mode == HOST_MODE_YAW_HOLD
+        .yaw_cmd_mrad_s = (heading_mode == HOST_MODE_YAW_HOLD ||
+                           heading_mode == HOST_MODE_YAW_TURN)
                               ? clamp_i16(w * 1000.0f)
                               : 0,
         .reserved = 0u,
@@ -984,6 +1020,27 @@ static void motor_control_task(void *argument)
                 w = heading_update(&heading_state, &heading_cfg, fresh, v, error,
                                    imu.timestamp_ms);
             }
+        } else if (heading_mode == HOST_MODE_YAW_TURN) {
+            icm42688_data_t imu;
+            if (!heading_read_fresh_imu(now, &imu)) {
+                heading_enter_fault();
+                heading_invalidate_velocity(now);
+                fresh = false;
+                v = 0.0f;
+                w = 0.0f;
+                (void)app_log_text("yawturn", "IMU_LOST");
+            } else {
+                const float turned_ccw = HEADING_CCW_SIGN *
+                    wrap_deg_180(imu.yaw - heading_ref_yaw_deg);
+                const float error = wrap_deg_180(heading_target_ccw_deg - turned_ccw);
+                /* Synthetic v only to open the F1 envelope to w_max: the
+                 * actual v used for wheel mixing below is forced to zero. */
+                const float v_authority = heading_cfg.w_max_rad_s * TRACK_M * 0.5f +
+                                         heading_cfg.v_inner_min_mps + 0.001f;
+                w = heading_update(&heading_state, &heading_cfg, true, v_authority,
+                                   error, imu.timestamp_ms);
+                v = 0.0f;
+            }
         }
 
         wheel_sample(&wheel_l);
@@ -1000,7 +1057,7 @@ static void motor_control_task(void *argument)
             int rc;
 
             motion.v_cmd_mps = fresh ? v : 0.0f;
-            motion.w_cmd_rps = fresh ? w : 0.0f;
+            motion.w_cmd_rps = (fresh || heading_mode == HOST_MODE_YAW_TURN) ? w : 0.0f;
             measured_motion(&motion.v_meas_mps, &motion.w_meas_rps);
             rc = n10_lidar_safety_step(ticks_to_ms(now), &motion, false, &so);
             if (rc != ERR_OK) {
@@ -1286,6 +1343,18 @@ int motor_control_handle_text(motor_text_cmd_t cmd_id, const char *args, size_t 
         command.u.tune.value[1] = v[1];
         command.u.tune.value[2] = v[2];
         command.u.tune.value[3] = v[3];
+        return submit_command(&command);
+    }
+
+    case MOTOR_TEXT_TURN: {
+        /* turn:<ccw_cdeg>  (integer, -18000..18000) -> firmware-local in-place turn */
+        if (!parse_floats(args, len, v, 1u))
+            return ERR_INVAL;
+        if (!(v[0] >= -18000.0f && v[0] <= 18000.0f) ||
+            v[0] != (float)(int)v[0])
+            return ERR_INVAL;
+        motor_cmd_t command = { .kind = MOTOR_CMD_YAW_TURN };
+        command.u.yaw_delta_cdeg = (int16_t)v[0];
         return submit_command(&command);
     }
 
