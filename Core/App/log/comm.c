@@ -96,6 +96,7 @@ enum {
     COMM_PKT_TELEMETRY_CFG = HOST_CMD_TELEMETRY_CFG,
     COMM_PKT_YAW_HOLD = HOST_CMD_YAW_HOLD,
     COMM_PKT_YAW_RELEASE = HOST_CMD_YAW_RELEASE,
+    COMM_PKT_TURN = HOST_CMD_TURN,
     COMM_PKT_UNKNOWN = HOST_CMD_ERROR,
 };
 
@@ -189,6 +190,10 @@ static void handle_packet(uint8_t cmd, const uint8_t *payload, uint32_t len)
 
     case COMM_PKT_YAW_RELEASE:
         handled = (len == 0u && motor_control_handle_yaw_release() == ERR_OK);
+        break;
+
+    case COMM_PKT_TURN:
+        handled = (motor_control_handle_yaw_turn(payload, len) == ERR_OK);
         break;
 
     default:
@@ -314,7 +319,7 @@ static int comm_handle_help(const char *args, size_t len)
     app_log_text("help", "store:<0 load|1 save|2 default>");
     app_log_text("help", "head:<kp>,<ki>,<wmax>[,<kd>]  heading RAM tune (DIRECT only)");
     app_log_text("help", "turn:<ccw_cdeg>  firmware in-place turn from standstill (0x07 releases)");
-    app_log_text("help", "bin:01=vel 02=servo 03=estop 04=clear 05=hz 06=yawhold 07=yawrel");
+    app_log_text("help", "bin:01=vel 02=servo 03=estop 04=clear 05=hz 06=yawhold 07=yawrel 08=turn");
     app_log_text("help", "text: USART1   bin+telem: USART3");
     app_log_text("help", "n10[:stat|start|stop]  USART10 230400 8N1");
     app_log_text("help", "safe[:stat|scan|yaw:<cdeg>|mirror:<0|1>]  N10 collision safety");

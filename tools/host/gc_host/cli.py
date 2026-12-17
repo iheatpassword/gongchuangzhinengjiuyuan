@@ -205,7 +205,10 @@ def _wait_live_telemetry(port, parser: FrameParser, timeout: float, expected_hz:
     """
     if expected_hz <= 0:
         return None
-    marker_hz = 5 if expected_hz != 5 else 10
+    # 37 Hz is outside the normal operating rates (20/50) and was not used by
+    # older scripts' 5/10-Hz marker, so a HORCO/WCH driver replay cannot
+    # synthesize it from a previous handshake. Never reuse the target rate.
+    marker_hz = 37 if expected_hz != 37 else 23
 
     # Phase 1: confirm the firmware executed a marker rate different from the
     # rate we are about to trust. Old pre-marker frames cannot carry marker_hz
@@ -213,16 +216,16 @@ def _wait_live_telemetry(port, parser: FrameParser, timeout: float, expected_hz:
     # callers/CLI normally use 20/50 and leave 5/10 as unusual markers.
     port.write(set_telemetry_hz_frame(marker_hz))
     deadline = time.monotonic() + timeout
-    saw_marker = False
+    marker: Telemetry | None = None
     while time.monotonic() < deadline:
         for frame in _read_available(port, parser):
             status = _telemetry_from_frame(frame)
             if status is not None and status.telemetry_hz == marker_hz:
-                saw_marker = True
-        if saw_marker:
+                marker = status
+        if marker is not None:
             break
         time.sleep(0.002)
-    if not saw_marker:
+    if marker is None:
         return None
 
     # Phase 2: drop any residual marker burst then request the rate we use.
@@ -235,7 +238,13 @@ def _wait_live_telemetry(port, parser: FrameParser, timeout: float, expected_hz:
         latest: Telemetry | None = None
         for frame in _read_available(port, parser):
             status = _telemetry_from_frame(frame)
-            if status is not None and status.telemetry_hz == expected_hz:
+            # A USB driver may still replay frames captured before the marker
+            # (same boot: lower sequence; earlier boot: much larger uptime).
+            # Only frames following the freshly observed marker are live.
+            if (status is not None and status.telemetry_hz == expected_hz and
+                    status.uptime_ms >= marker.uptime_ms and
+                    status.uptime_ms - marker.uptime_ms <= 30_000 and
+                    status.sequence >= marker.sequence):
                 latest = status
         if latest is not None:
             return latest

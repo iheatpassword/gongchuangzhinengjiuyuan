@@ -23,6 +23,7 @@ CMD_CLEAR_ESTOP: Final[int] = 0x04
 CMD_TELEMETRY_CFG: Final[int] = 0x05
 CMD_YAW_HOLD: Final[int] = 0x06
 CMD_YAW_RELEASE: Final[int] = 0x07
+CMD_TURN: Final[int] = 0x08
 CMD_TELEMETRY: Final[int] = 0x81
 CMD_ERROR: Final[int] = 0xFF
 
@@ -100,6 +101,10 @@ class TelemetryFlags(IntFlag):
     RIGHT_PID_ON = 1 << 6
     YAW_HOLD = 1 << 7
     YAW_FAULT = 1 << 8
+    HEADING_BRAKING = 1 << 9
+    HEADING_TRIMMING = 1 << 10
+    TURN_DONE = 1 << 11
+    TURN_FAILED = 1 << 12
 
 
 @dataclass(frozen=True)
@@ -175,6 +180,14 @@ class Telemetry:
     @property
     def reset_by_watchdog(self) -> bool:
         return bool(self.flags & TelemetryFlags.RESET_WATCHDOG)
+
+    @property
+    def turn_done(self) -> bool:
+        return bool(self.flags & TelemetryFlags.TURN_DONE)
+
+    @property
+    def turn_failed(self) -> bool:
+        return bool(self.flags & TelemetryFlags.TURN_FAILED)
 
     @property
     def safety_latched(self) -> bool:
@@ -265,6 +278,13 @@ def yaw_hold_frame(delta_ccw_cdeg: int) -> bytes:
 def yaw_release_frame() -> bytes:
     """0x07: return to direct velocity mode; old speed commands are discarded."""
     return encode_frame(CMD_YAW_RELEASE)
+
+
+def turn_frame(delta_ccw_cdeg: int) -> bytes:
+    """0x08: firmware-local in-place turn from standstill; terminal result in telemetry flags."""
+    if not isinstance(delta_ccw_cdeg, int) or not -18000 <= delta_ccw_cdeg <= 18000:
+        raise ValueError("delta_ccw_cdeg must be an integer in -18000..18000")
+    return encode_frame(CMD_TURN, struct.pack("<h", delta_ccw_cdeg))
 
 
 def telemetry_frame(status: Telemetry) -> bytes:

@@ -20,7 +20,7 @@
  *   store:<0|1|2>                 0=从 Flash 加载 1=保存 2=恢复默认
  *   dump[:0]                      由电机任务打印当前参数
  *   head:<kp>,<ki>,<wmax>[,<kd>]  航向外环 RAM 调参（Kd 为 yaw-rate 阻尼；不落 Flash；仅 DIRECT 且静止生效）
- *   turn:<ccw_cdeg>               固件本地原地转向（v=0；相对当前 yaw 的 CCW 角，±18000；0x07/停止退出）
+ *   turn:<ccw_cdeg>               固件本地原地转向（同二进制0x08；自动DONE/TIMEOUT；0x07/停止退出）
  *   stop                          锁存软件急停（等同二进制 0x03）
  *   clear                         解除急停（静止时才生效，等同 0x04）
  *
@@ -77,6 +77,11 @@ int motor_control_handle_telemetry_config(const uint8_t *payload, uint32_t len);
 /* 通信层调用：0x06 航向保持（int16 相对CCW角度，单位0.01°）；0x07 退出航向保持。 */
 int motor_control_handle_yaw_hold(const uint8_t *payload, uint32_t len);
 int motor_control_handle_yaw_release(void);
+
+/* 通信层调用：0x08 固件本地原地转向（int16 相对CCW角度，单位0.01°）。
+ * 仅静止、READY、IMU新鲜且AUTO模式时受理；自动在容差带驻留后DONE，
+ * 或超时/IMU故障进入FAILED，均回直接模式并清速度。 */
+int motor_control_handle_yaw_turn(const uint8_t *payload, uint32_t len);
 
 /* 通信层调用：文本调参命令。args 指向 ':' 之后的内容，不带换行。 */
 int motor_control_handle_text(motor_text_cmd_t cmd, const char *args, size_t len);

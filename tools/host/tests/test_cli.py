@@ -125,8 +125,8 @@ class CliTests(unittest.TestCase):
                     if frame.cmd == CMD_TELEMETRY_CFG:
                         self.rate = frame.payload[0]
                         self.writes.append(self.rate)
-                        if self.rate == 5:  # marker acknowledged by new-rate frames
-                            self.queue.extend(telemetry_frame(status(100, 20_000, 5)))
+                        if self.rate == 37:  # marker acknowledged by new-rate frames
+                            self.queue.extend(telemetry_frame(status(100, 20_000, 37)))
                         elif self.rate == 50:  # expected stream arrives as a burst
                             self.queue.extend(telemetry_frame(status(501, 30_000, 50)))
                             self.queue.extend(telemetry_frame(status(502, 30_020, 50)))
@@ -146,9 +146,9 @@ class CliTests(unittest.TestCase):
             got = _wait_live_telemetry(port, FrameParser(), 0.2, 50)
         self.assertIsNotNone(got)
         assert got is not None
-        # stale hz=20 backlog was ignored, marker hz=5 was observed before the
+        # stale hz=20 backlog was ignored, marker hz=37 was observed before the
         # reset, and only then was the expected hz=50 stream requested/accepted.
-        self.assertEqual(port.writes, [5, 50])
+        self.assertEqual(port.writes, [37, 50])
         self.assertEqual(port.resets, 1)
         self.assertEqual(got.sequence, 502)
         self.assertEqual(got.telemetry_hz, 50)

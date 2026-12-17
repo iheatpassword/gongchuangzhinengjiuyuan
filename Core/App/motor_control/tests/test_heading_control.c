@@ -41,7 +41,7 @@ static void test_defaults_and_limits(void)
     CHECK_NEAR(c.v_inner_min_mps, 0.020f, 1e-7f);
     CHECK_NEAR(c.half_track_m, 0.0885f, 1e-7f);
     CHECK_NEAR(c.nominal_dt_s, 0.010f, 1e-7f);
-    CHECK_NEAR(c.kd_rad_s_per_deg_s, 0.004f, 1e-7f);
+    CHECK_NEAR(c.kd_rad_s_per_deg_s, 0.012f, 1e-7f);
     CHECK_NEAR(c.rate_tau_s, 0.040f, 1e-7f);
 
     /* F1: v=100mm/s allows the full 0.80; 60/50/30 mm/s are derated. */

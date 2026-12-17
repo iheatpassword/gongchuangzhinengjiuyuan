@@ -18,6 +18,7 @@
  *   0x05 遥测频率   LEN=1   uint8 hz，0=关闭，1..50 开启
  *   0x06 航向保持   LEN=2   int16 delta_cedeg：相对开启瞬间的期望左转角（+逆时针/左），±18000
  *   0x07 退出航向   LEN=0   回直接速度模式；清旧速度，必须重新发0x01
+ *   0x08 原地转向   LEN=2   int16 delta_cedeg：静止时固件100Hz原地转，自动DONE/TIMEOUT
  *
  * 上行命令：
  *   0x81 周期遥测   v4 LEN=92（兼容解析v3 LEN=88 / v2 LEN=64 / v1 LEN=56），布局见 host_telemetry_pack()
@@ -32,6 +33,7 @@
 #define HOST_CMD_TELEMETRY_CFG  0x05u
 #define HOST_CMD_YAW_HOLD       0x06u
 #define HOST_CMD_YAW_RELEASE    0x07u
+#define HOST_CMD_TURN           0x08u
 #define HOST_CMD_TELEMETRY      0x81u
 #define HOST_CMD_ERROR          0xFFu
 
@@ -54,6 +56,10 @@
 #define HOST_FLAG_RIGHT_PID_ON      (1u << 6)
 #define HOST_FLAG_YAW_HOLD          (1u << 7)
 #define HOST_FLAG_YAW_FAULT         (1u << 8)
+#define HOST_FLAG_HEADING_BRAKING   (1u << 9)  /* mode1 active controlled stop; cmd_v is synthetic */
+#define HOST_FLAG_HEADING_TRIMMING  (1u << 10) /* mode1 standstill residual-heading trim */
+#define HOST_FLAG_TURN_DONE         (1u << 11) /* last mode3 request reached band+dwell */
+#define HOST_FLAG_TURN_FAILED       (1u << 12) /* last mode3 request timed out / IMU fault */
 
 /* 遥测 mode 字段。 */
 #define HOST_MODE_DIRECT 0u

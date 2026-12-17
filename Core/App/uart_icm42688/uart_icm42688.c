@@ -127,7 +127,10 @@ static void handle_report(const uint8_t *data, uint8_t len)
     }
 
     parsed.valid = true;
-    parsed.timestamp_ms = (uint32_t)((uint32_t)xTaskGetTickCount() * 1000u /
+    /* Keep the ticks->ms product in 64 bits (same as motor_control ticks_to_ms).
+     * The old 32-bit product wrapped after ~71.6 min at 1 kHz, making fresh
+     * IMU frames look millions of ms old and disabling heading hold/turn. */
+    parsed.timestamp_ms = (uint32_t)(((uint64_t)xTaskGetTickCount() * 1000u) /
                                      (uint32_t)configTICK_RATE_HZ);
 
     xSemaphoreTake(s_lock, portMAX_DELAY);

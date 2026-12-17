@@ -72,6 +72,31 @@
 #define LOG_EVERY          (1000u / (CTRL_PERIOD_MS * LOG_HZ))
 
 #define PI_F               3.14159265358979f
+#define RPM_PER_MPS        (60.0f / (PI_F * WHEEL_D_M))
+
+/*
+ * 600 mm/s 地面整定（2026-12-18）：主机阶跃 0->600 mm/s 时，等速双轮目标
+ * 无法消除两履带起步牵引差；把线速度上升包络限制为 0.75 m/s^2 后，起步
+ * 偏航冲量显著降低且 duty 峰值远离饱和。只限制"向目标加速"的一侧；松令、
+ * 减速和换向命令立即生效，不拖慢刹车。直接模式和航向保持都使用该包络。
+ */
+#define CMD_V_RISE_MPS2    0.75f
+
+/*
+ * 航向保持的停车收尾：零速后先做 heading_braking 主动制动；车真正停稳后，
+ * 若仍有停车残余偏航，就在原地用同一个 100 Hz 航向环做小幅回中。进入/退出
+ * 用不同门限形成滞回，避免在 0.01° 量化噪声上反复启停；超时则放弃修角。
+ */
+#define HEADING_TRIM_ENTER_DEG    0.25f
+#define HEADING_TRIM_EXIT_DEG     0.08f
+#define HEADING_TRIM_TIMEOUT_MS   2500u
+
+/* 正式原地转向动作（0x08 / 文本 turn:）：到带内并连续驻留后自动 DONE；
+ * 超时或 IMU 故障为 FAILED；两种终态都清速度、回 mode0 并保持结果标志。 */
+#define HEADING_TURN_DONE_BAND_DEG    0.5f
+#define HEADING_TURN_DONE_DWELL_MS    600u
+#define HEADING_TURN_TIMEOUT_MS       12000u
+#define HEADING_TURN_KD_RAD_S_PER_DEG_S 0.004f  /* original in-place damping; mode1 keeps .012 */
 
 /* 参数记录版本：改结构体布局时要 +1。 */
 #define PARAMS_VERSION     0x4D01u
@@ -229,6 +254,15 @@ static float heading_ref_yaw_deg;      /* 使能瞬间的原始 yaw */
 static float heading_target_ccw_deg;   /* 相对基准期望的CCW转角逐度 */
 static heading_config_t heading_cfg;   /* 仅 motor 任务写；RAM 调参不落 Flash */
 static heading_state_t heading_state;  /* 仅 motor 任务写；get 不到，遥测快照会带出 */
+static float v_track_mps;              /* 加速包络后的线速度指令（有符号） */
+static bool heading_braking;            /* 航向保持收到零速后的主动制动阶段 */
+static float heading_brake_base_mps;    /* 制动阶段的合成基础速度（有符号） */
+static bool heading_trimming;           /* 停车后原地回中（仅 mode1 零速） */
+static uint32_t heading_trim_ticks;     /* 回中持续时间，100 Hz tick 计数 */
+static uint32_t heading_turn_ticks;      /* mode3 本次动作已运行 tick */
+static uint32_t heading_turn_in_band;    /* mode3 连续在 DONE 带内 tick */
+static bool turn_done_latched;           /* flags.TURN_DONE，直到下一次转向 */
+static bool turn_failed_latched;         /* flags.TURN_FAILED，直到下一次转向 */
 
 /* N10 碰撞安全层状态（仅 motor 任务写；get_safety 临界区拷贝）。 */
 static n10_safety_output_t safety_snapshot;
@@ -550,11 +584,25 @@ static void heading_invalidate_velocity(TickType_t now)
     cmd_received = false;
 }
 
+static void motion_envelope_reset(void)
+{
+    v_track_mps = 0.0f;
+    heading_braking = false;
+    heading_brake_base_mps = 0.0f;
+    heading_trimming = false;
+    heading_trim_ticks = 0u;
+}
+
 static void heading_enter_fault(void)
 {
+    if (heading_mode == HOST_MODE_YAW_TURN) {
+        turn_failed_latched = true;
+        turn_done_latched = false;
+    }
     heading_mode = HOST_MODE_YAW_FAULT;
     heading_state_reset(&heading_state);
     heading_target_ccw_deg = 0.0f;
+    motion_envelope_reset();
 }
 
 static void heading_apply_hold(TickType_t now, float delta_ccw_deg)
@@ -573,6 +621,9 @@ static void heading_apply_hold(TickType_t now, float delta_ccw_deg)
     heading_state_reset(&heading_state);
     heading_mode = HOST_MODE_YAW_HOLD;
     heading_invalidate_velocity(now);
+    motion_envelope_reset();
+    turn_done_latched = false;
+    turn_failed_latched = false;
     const float log_values[2] = {delta_ccw_deg, imu.yaw};
     (void)app_log_f32("yawhold", log_values, 2u);
 }
@@ -599,6 +650,11 @@ static void heading_apply_turn(TickType_t now, float delta_ccw_deg)
     heading_state_reset(&heading_state);
     heading_mode = HOST_MODE_YAW_TURN;
     heading_invalidate_velocity(now);
+    motion_envelope_reset();
+    heading_turn_ticks = 0u;
+    heading_turn_in_band = 0u;
+    turn_done_latched = false;
+    turn_failed_latched = false;
     const float log_values[2] = {delta_ccw_deg, imu.yaw};
     (void)app_log_f32("yawturn", log_values, 2u);
 }
@@ -609,6 +665,7 @@ static void heading_apply_release(TickType_t now)
     heading_state_reset(&heading_state);
     heading_target_ccw_deg = 0.0f;
     heading_invalidate_velocity(now);
+    motion_envelope_reset();
     (void)app_log_text("yawhold", "RELEASED");
 }
 
@@ -619,6 +676,7 @@ static void apply_estop(TickType_t now)
     heading_state_reset(&heading_state);
     heading_target_ccw_deg = 0.0f;
     heading_invalidate_velocity(now);
+    motion_envelope_reset();
     wheel_force_stop(&wheel_l);
     wheel_force_stop(&wheel_r);
 
@@ -683,6 +741,7 @@ static void apply_clear(TickType_t now)
     while (xQueueReceive(cmd_queue, &discarded, 0) == pdTRUE) {
     }
     heading_invalidate_velocity(now);
+    motion_envelope_reset();
     if (estop_active)
         estop_latched = false;
     (void)app_log_text("estop", "CLEARED");
@@ -773,6 +832,8 @@ static void process_motor_commands(TickType_t now)
             break;
 
         case MOTOR_CMD_YAW_TURN:
+            turn_done_latched = false;
+            turn_failed_latched = false;
             if (!estop_latched && safety_state_cache == N10_SAFETY_READY &&
                 chassis_stopped())
                 heading_apply_turn(now, (float)command.u.yaw_delta_cdeg / 100.0f);
@@ -900,6 +961,14 @@ static void telemetry_service(TickType_t now, float v, float w, bool fresh)
         flags |= HOST_FLAG_YAW_HOLD;
     else if (heading_mode == HOST_MODE_YAW_FAULT)
         flags |= HOST_FLAG_YAW_FAULT;
+    if (heading_braking)
+        flags |= HOST_FLAG_HEADING_BRAKING;
+    if (heading_trimming)
+        flags |= HOST_FLAG_HEADING_TRIMMING;
+    if (turn_done_latched)
+        flags |= HOST_FLAG_TURN_DONE;
+    if (turn_failed_latched)
+        flags |= HOST_FLAG_TURN_FAILED;
 
     const float vl_mps = wheel_l.meas * PI_F * WHEEL_D_M / 60.0f;
     const float vr_mps = wheel_r.meas * PI_F * WHEEL_D_M / 60.0f;
@@ -1015,10 +1084,86 @@ static void motor_control_task(void *argument)
                 const float turned_ccw = HEADING_CCW_SIGN *
                     wrap_deg_180(imu.yaw - heading_ref_yaw_deg);
                 const float error = wrap_deg_180(heading_target_ccw_deg - turned_ccw);
-                /* F1-F4 在 heading_control.c：可行 w 包络、按 w_lim 的条件积分、
-                 * 无速度授权清积分、只在新 IMU 帧按时间戳 dt 更新。 */
-                w = heading_update(&heading_state, &heading_cfg, fresh, v, error,
-                                   imu.timestamp_ms);
+                const float rise_step = CMD_V_RISE_MPS2 * CTRL_DT_S;
+                const float target_v = fresh ? cmd.v_mps : 0.0f;
+
+                if (fabsf(target_v) >= 0.0001f) {
+                    /* 有新的非零主机速度：结束（或取消）制动，按 0.75 m/s^2
+                     * 包络向目标加速。减速/换向立即交给原有轮目标斜坡。 */
+                    heading_braking = false;
+                    heading_brake_base_mps = 0.0f;
+                    heading_trimming = false;
+                    heading_trim_ticks = 0u;
+                    if (target_v * v_track_mps < 0.0f)
+                        v_track_mps = 0.0f;
+                    if (fabsf(target_v) <= fabsf(v_track_mps)) {
+                        v_track_mps = target_v;
+                    } else {
+                        v_track_mps += copysignf(fminf(rise_step, fabsf(target_v) - fabsf(v_track_mps)),
+                                                 target_v);
+                    }
+                    v = v_track_mps;
+                    /* F1-F4 在 heading_control.c：可行 w 包络、按 w_lim 的条件积分、
+                     * 无速度授权清积分、只在新 IMU 帧按时间戳 dt 更新。 */
+                    w = heading_update(&heading_state, &heading_cfg, true, fabsf(v), error,
+                                       imu.timestamp_ms);
+                } else {
+                    /* 主机给零（或超时）后不立刻丢航向：先把当前轮目标均值
+                     * 作为合成基础速度，按原 RPM_SLEW 同步下降；期间仍用 IMU
+                     * 误差产生差速，主动补偿两履带制动不一致造成的停车偏航。
+                     * 只续航向保持；0x07/急停/安全锁存/IMU故障立即退出。 */
+                    if (!heading_braking && v_track_mps != 0.0f) {
+                        const float avg_rpm = 0.5f * (fabsf(wheel_l.target) + fabsf(wheel_r.target));
+                        const float base = avg_rpm / RPM_PER_MPS;
+                        if (base >= 0.02f) {
+                            heading_brake_base_mps = copysignf(base, v_track_mps);
+                            heading_braking = true;
+                        }
+                    }
+                    v_track_mps = 0.0f;
+                    if (heading_braking && fabsf(heading_brake_base_mps) >= 0.02f) {
+                        const float dec_step = (RPM_SLEW / RPM_PER_MPS) * CTRL_DT_S;
+                        v = heading_brake_base_mps;
+                        w = heading_update(&heading_state, &heading_cfg, true, fabsf(v), error,
+                                           imu.timestamp_ms);
+                        if (fabsf(heading_brake_base_mps) <= dec_step)
+                            heading_brake_base_mps = 0.0f;
+                        else
+                            heading_brake_base_mps -= copysignf(dec_step, heading_brake_base_mps);
+                    } else {
+                        heading_braking = false;
+                        heading_brake_base_mps = 0.0f;
+                        v = 0.0f;
+                        const float abs_error = fabsf(error);
+
+                        /* 制动包络结束后轮子仍会因惯性滑行一小段；必须等
+                         * 编码器也确认停稳，才在原地把残余偏航修回目标。 */
+                        if (!heading_trimming && chassis_stopped() &&
+                            abs_error > HEADING_TRIM_ENTER_DEG) {
+                            heading_trimming = true;
+                            heading_trim_ticks = 0u;
+                        }
+                        if (heading_trimming) {
+                            if (abs_error <= HEADING_TRIM_EXIT_DEG ||
+                                heading_trim_ticks >= (HEADING_TRIM_TIMEOUT_MS / CTRL_PERIOD_MS)) {
+                                heading_trimming = false;
+                                heading_trim_ticks = 0u;
+                                w = heading_update(&heading_state, &heading_cfg, fresh, 0.0f, error,
+                                                   imu.timestamp_ms);
+                            } else {
+                                const float v_authority = heading_cfg.w_max_rad_s * TRACK_M * 0.5f +
+                                                         heading_cfg.v_inner_min_mps + 0.001f;
+                                w = heading_update(&heading_state, &heading_cfg, true, v_authority,
+                                                   error, imu.timestamp_ms);
+                                heading_trim_ticks++;
+                                v = 0.0f;
+                            }
+                        } else {
+                            w = heading_update(&heading_state, &heading_cfg, fresh, 0.0f, error,
+                                               imu.timestamp_ms);
+                        }
+                    }
+                }
             }
         } else if (heading_mode == HOST_MODE_YAW_TURN) {
             icm42688_data_t imu;
@@ -1037,10 +1182,57 @@ static void motor_control_task(void *argument)
                  * actual v used for wheel mixing below is forced to zero. */
                 const float v_authority = heading_cfg.w_max_rad_s * TRACK_M * 0.5f +
                                          heading_cfg.v_inner_min_mps + 0.001f;
-                w = heading_update(&heading_state, &heading_cfg, true, v_authority,
-                                   error, imu.timestamp_ms);
-                v = 0.0f;
+                heading_turn_ticks++;
+                if (fabsf(error) <= HEADING_TURN_DONE_BAND_DEG)
+                    heading_turn_in_band++;
+                else
+                    heading_turn_in_band = 0u;
+
+                if (heading_turn_in_band >= (HEADING_TURN_DONE_DWELL_MS / CTRL_PERIOD_MS)) {
+                    turn_done_latched = true;
+                    turn_failed_latched = false;
+                    heading_mode = HOST_MODE_DIRECT;
+                    heading_state_reset(&heading_state);
+                    heading_target_ccw_deg = 0.0f;
+                    heading_invalidate_velocity(now);
+                    motion_envelope_reset();
+                    fresh = false;
+                    v = 0.0f;
+                    w = 0.0f;
+                    (void)app_log_text("yawturn", "DONE");
+                } else if (heading_turn_ticks >= (HEADING_TURN_TIMEOUT_MS / CTRL_PERIOD_MS)) {
+                    turn_done_latched = false;
+                    turn_failed_latched = true;
+                    heading_mode = HOST_MODE_DIRECT;
+                    heading_state_reset(&heading_state);
+                    heading_target_ccw_deg = 0.0f;
+                    heading_invalidate_velocity(now);
+                    motion_envelope_reset();
+                    fresh = false;
+                    v = 0.0f;
+                    w = 0.0f;
+                    (void)app_log_text("yawturn", "TIMEOUT");
+                } else {
+                    heading_config_t turn_cfg = heading_cfg;
+                    turn_cfg.kd_rad_s_per_deg_s = HEADING_TURN_KD_RAD_S_PER_DEG_S;
+                    w = heading_update(&heading_state, &turn_cfg, true, v_authority,
+                                       error, imu.timestamp_ms);
+                    v = 0.0f;
+                }
             }
+        } else if (heading_mode == HOST_MODE_DIRECT) {
+            /* 直接模式的线速度加速包络；w 仍由 0x01 原样直通。 */
+            const float rise_step = CMD_V_RISE_MPS2 * CTRL_DT_S;
+            const float target_v = fresh ? cmd.v_mps : 0.0f;
+            if (target_v * v_track_mps < 0.0f)
+                v_track_mps = 0.0f;
+            if (fabsf(target_v) <= fabsf(v_track_mps)) {
+                v_track_mps = target_v;
+            } else {
+                v_track_mps += copysignf(fminf(rise_step, fabsf(target_v) - fabsf(v_track_mps)),
+                                         target_v);
+            }
+            v = v_track_mps;
         }
 
         wheel_sample(&wheel_l);
@@ -1056,8 +1248,8 @@ static void motor_control_task(void *argument)
             n10_safety_output_t so;
             int rc;
 
-            motion.v_cmd_mps = fresh ? v : 0.0f;
-            motion.w_cmd_rps = (fresh || heading_mode == HOST_MODE_YAW_TURN) ? w : 0.0f;
+            motion.v_cmd_mps = v;
+            motion.w_cmd_rps = w;
             measured_motion(&motion.v_meas_mps, &motion.w_meas_rps);
             rc = n10_lidar_safety_step(ticks_to_ms(now), &motion, false, &so);
             if (rc != ERR_OK) {
@@ -1087,6 +1279,7 @@ static void motor_control_task(void *argument)
                 heading_state_reset(&heading_state);
                 heading_target_ccw_deg = 0.0f;
                 heading_invalidate_velocity(now);
+                motion_envelope_reset();
                 fresh = false;
                 v = 0.0f;
                 w = 0.0f;
@@ -1097,6 +1290,7 @@ static void motor_control_task(void *argument)
                 if (so.state != N10_SAFETY_READY &&
                     (fresh || v != 0.0f || w != 0.0f)) {
                     heading_invalidate_velocity(now);
+                    motion_envelope_reset();
                     fresh = false;
                     v = 0.0f;
                     w = 0.0f;
@@ -1263,6 +1457,20 @@ int motor_control_handle_yaw_hold(const uint8_t *payload, uint32_t len)
 int motor_control_handle_yaw_release(void)
 {
     const motor_cmd_t command = { .kind = MOTOR_CMD_YAW_RELEASE };
+    return submit_command(&command);
+}
+
+int motor_control_handle_yaw_turn(const uint8_t *payload, uint32_t len)
+{
+    if (!payload || len != 2u)
+        return ERR_INVAL;
+    int16_t delta_cdeg = (int16_t)((uint16_t)payload[0] |
+                                   ((uint16_t)payload[1] << 8));
+    if (delta_cdeg < -18000 || delta_cdeg > 18000)
+        return ERR_INVAL;
+
+    motor_cmd_t command = { .kind = MOTOR_CMD_YAW_TURN };
+    command.u.yaw_delta_cdeg = delta_cdeg;
     return submit_command(&command);
 }
 

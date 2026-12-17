@@ -25,6 +25,7 @@ from gc_host.protocol import (
     velocity_frame,
     yaw_hold_frame,
     yaw_release_frame,
+    turn_frame,
 )
 
 
@@ -63,6 +64,9 @@ class FrameEncodingTests(unittest.TestCase):
         self.assertEqual(yaw_hold_frame(9000).hex(" ").upper(), "AA 55 01 06 02 28 23 2F")
         self.assertEqual(yaw_hold_frame(-9000).hex(" ").upper(), "AA 55 01 06 02 D8 DC C8")
         self.assertEqual(yaw_release_frame().hex(" ").upper(), "AA 55 01 07 00 00")
+        self.assertEqual(turn_frame(0).hex(" ").upper(), "AA 55 01 08 02 00 00 04")
+        self.assertEqual(turn_frame(9000).hex(" ").upper(), "AA 55 01 08 02 28 23 EB")
+        self.assertEqual(turn_frame(-9000).hex(" ").upper(), "AA 55 01 08 02 D8 DC 0C")
 
     def test_crc_reference_vector(self) -> None:
         # Body = DEV CMD LEN for the E-stop frame above.
@@ -77,6 +81,8 @@ class FrameEncodingTests(unittest.TestCase):
             servo_frame(181)
         with self.assertRaises(ValueError):
             set_telemetry_hz_frame(51)
+        with self.assertRaises(ValueError):
+            turn_frame(18001)
         with self.assertRaises(ValueError):
             encode_frame(1, bytes(MAX_PAYLOAD + 1))
         with self.assertRaises(ValueError):

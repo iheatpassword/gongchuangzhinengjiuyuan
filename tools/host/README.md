@@ -1,5 +1,7 @@
 # 履带车上位机工具与协议（A/B1 + N10 安全层，遥测 v3）
 
+> **2026-12-18 当前实车链路（优先于下文历史说明）**：USART3 上位机改接 **HORCO COM19**（serial `a60fe966`）；COM30（`1b207a35`）仍是 USART1 文本调试/SWD。当前遥测为 **v4 LEN=92**；新增 `gc_host.turn`（二进制0x08固件自动原地转，终态 flags bit11 DONE/bit12 FAILED）及 mode1 停车 flags bit9 BRAKING/bit10 TRIMMING。`_wait_live_telemetry` 已改37Hz标记并用序号/uptime过滤驱动重放。600调参与阶段一的状态、门槛缺口及原始证据索引见 [600底盘整定与阶段一工作记录](../../reports/600底盘整定与阶段一_工作记录.md)。下文 WCH/旧增益/旧遥测版本描述是历史记录。
+
 本目录是 PC 侧测试工具，不参与 STM32 构建。核心 `gc_host/protocol.py` 不依赖第三方库；只有真正打开串口时才需要 `pyserial`。
 
 > **串口别接错**：这些命令走 **USART3（PD8 TX / PD9 RX，115200 8N1，3.3 V TTL，共地）**。HORCO 探针的 COM30 是 **USART1**，只说话文本控制台/日志，不能运行本 CLI，也不是 0x01 控制口。
