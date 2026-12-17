@@ -34,14 +34,14 @@ static void test_defaults_and_limits(void)
     heading_state_t s;
 
     heading_config_defaults(&c);
-    CHECK_NEAR(c.kp_rad_s_per_deg, 0.060f, 1e-7f);
-    CHECK_NEAR(c.ki_rad_s_per_deg_s, 0.008f, 1e-7f);
+    CHECK_NEAR(c.kp_rad_s_per_deg, 0.200f, 1e-7f);
+    CHECK_NEAR(c.ki_rad_s_per_deg_s, 0.050f, 1e-7f);
     CHECK_NEAR(c.i_limit_rad_s, 0.25f, 1e-7f);
     CHECK_NEAR(c.w_max_rad_s, 0.80f, 1e-7f);
     CHECK_NEAR(c.v_inner_min_mps, 0.020f, 1e-7f);
     CHECK_NEAR(c.half_track_m, 0.0885f, 1e-7f);
     CHECK_NEAR(c.nominal_dt_s, 0.010f, 1e-7f);
-    CHECK_NEAR(c.kd_rad_s_per_deg_s, 0.0f, 1e-7f);
+    CHECK_NEAR(c.kd_rad_s_per_deg_s, 0.004f, 1e-7f);
     CHECK_NEAR(c.rate_tau_s, 0.040f, 1e-7f);
 
     /* F1: v=100mm/s allows the full 0.80; 60/50/30 mm/s are derated. */
@@ -74,6 +74,7 @@ static void test_sign_first_frame_and_same_frame_hold(void)
     heading_config_defaults(&c);
     c.kp_rad_s_per_deg = 0.020f;      /* behaviour cases below use the pre-tuning gains */
     c.ki_rad_s_per_deg_s = 0.005f;
+    c.kd_rad_s_per_deg_s = 0.0f;
     heading_state_reset(&s);
 
     /* First valid frame: dt falls back to nominal 10 ms, I += Ki*e*dt. */
@@ -117,6 +118,7 @@ static void test_dt_from_imu_timestamp(void)
     heading_config_defaults(&c);
     c.kp_rad_s_per_deg = 0.020f;
     c.ki_rad_s_per_deg_s = 0.005f;
+    c.kd_rad_s_per_deg_s = 0.0f;
     /* Isolate the integral: no P term. */
     c.kp_rad_s_per_deg = 0.0f;
     heading_state_reset(&s);
@@ -147,6 +149,7 @@ static void test_saturation_against_v_dependent_limit(void)
     heading_config_defaults(&c);
     c.kp_rad_s_per_deg = 0.020f;
     c.ki_rad_s_per_deg_s = 0.005f;
+    c.kd_rad_s_per_deg_s = 0.0f;
     heading_state_reset(&s);
 
     /* v=100: e=100° -> P=2.0 saturates at 0.8; integrator must NOT wind up. */
@@ -210,6 +213,7 @@ static void test_no_authority_clears_integral(void)
     heading_config_defaults(&c);
     c.kp_rad_s_per_deg = 0.020f;
     c.ki_rad_s_per_deg_s = 0.005f;
+    c.kd_rad_s_per_deg_s = 0.0f;
     heading_state_reset(&s);
 
     /* Build some integral at v=100. */
@@ -247,6 +251,7 @@ static void test_limit_change_between_samples(void)
     heading_config_defaults(&c);
     c.kp_rad_s_per_deg = 0.020f;
     c.ki_rad_s_per_deg_s = 0.005f;
+    c.kd_rad_s_per_deg_s = 0.0f;
     heading_state_reset(&s);
 
     /* Saturate the output at v=100. */

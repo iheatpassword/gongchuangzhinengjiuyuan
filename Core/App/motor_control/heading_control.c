@@ -22,7 +22,7 @@ void heading_config_defaults(heading_config_t *cfg)
     cfg->v_inner_min_mps = HEADING_V_INNER_MIN_DEFAULT_MPS;
     cfg->half_track_m = 0.0885f; /* TRACK_M=0.177 in motor_control.c */
     cfg->nominal_dt_s = HEADING_NOMINAL_DT_S;
-    cfg->kd_rad_s_per_deg_s = 0.0f;
+    cfg->kd_rad_s_per_deg_s = HEADING_KD_DEFAULT_RAD_S_PER_DEG_S;
     cfg->rate_tau_s = HEADING_RATE_TAU_DEFAULT_S;
 }
 
