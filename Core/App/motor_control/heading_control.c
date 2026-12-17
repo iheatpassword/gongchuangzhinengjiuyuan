@@ -22,6 +22,8 @@ void heading_config_defaults(heading_config_t *cfg)
     cfg->v_inner_min_mps = HEADING_V_INNER_MIN_DEFAULT_MPS;
     cfg->half_track_m = 0.0885f; /* TRACK_M=0.177 in motor_control.c */
     cfg->nominal_dt_s = HEADING_NOMINAL_DT_S;
+    cfg->kd_rad_s_per_deg_s = 0.0f;
+    cfg->rate_tau_s = HEADING_RATE_TAU_DEFAULT_S;
 }
 
 void heading_state_reset(heading_state_t *st)
@@ -34,6 +36,9 @@ void heading_state_reset(heading_state_t *st)
     st->w_limit_rad_s = 0.0f;
     st->last_imu_ts_ms = 0u;
     st->have_imu_ts = false;
+    st->last_error_deg = 0.0f;
+    st->rate_deg_s = 0.0f;
+    st->have_last_error = false;
 }
 
 float heading_w_limit(const heading_config_t *cfg, float v_mps)
@@ -60,6 +65,7 @@ float heading_update(heading_state_t *st, const heading_config_t *cfg,
     float w_limit;
     float p;
     float unsat;
+    float d_term;
     bool sat_hi;
     bool sat_lo;
 
@@ -89,6 +95,8 @@ float heading_update(heading_state_t *st, const heading_config_t *cfg,
     if (!velocity_fresh || w_limit <= 0.0f) {
         st->integral_rad_s = 0.0f;
         st->w_rad_s = 0.0f;
+        st->have_last_error = false;
+        st->rate_deg_s = 0.0f;
         return 0.0f;
     }
 
@@ -105,7 +113,23 @@ float heading_update(heading_state_t *st, const heading_config_t *cfg,
     }
 
     p = cfg->kp_rad_s_per_deg * error_deg;
-    unsat = p + st->integral_rad_s;
+
+    /* Damping on the measured heading-rate: d(error)/dt = -d(turned)/dt.
+     * Initialise the history on the first frame (no derivative kick after a
+     * target change), then low-pass the rate to suppress 0.01 deg yaw
+     * quantisation noise. */
+    if (!st->have_last_error) {
+        st->last_error_deg = error_deg;
+        st->rate_deg_s = 0.0f;
+        st->have_last_error = true;
+    } else if (dt > 0.0f) {
+        const float raw_rate = (error_deg - st->last_error_deg) / dt;
+        const float alpha = dt / (cfg->rate_tau_s + dt);
+        st->rate_deg_s += alpha * (raw_rate - st->rate_deg_s);
+        st->last_error_deg = error_deg;
+    }
+    d_term = cfg->kd_rad_s_per_deg_s * st->rate_deg_s;
+    unsat = p + st->integral_rad_s + d_term;
 
     /* F2: conditional integration against the real (v-dependent) w_lim. */
     sat_hi = (unsat >= w_limit) && (error_deg > 0.0f);
@@ -120,7 +144,7 @@ float heading_update(heading_state_t *st, const heading_config_t *cfg,
         st->integral_rad_s = clampf(st->integral_rad_s, -w_limit, w_limit);
     }
 
-    st->w_rad_s = clampf(cfg->kp_rad_s_per_deg * error_deg + st->integral_rad_s,
+    st->w_rad_s = clampf(cfg->kp_rad_s_per_deg * error_deg + st->integral_rad_s + d_term,
                          -w_limit, w_limit);
     return st->w_rad_s;
 }

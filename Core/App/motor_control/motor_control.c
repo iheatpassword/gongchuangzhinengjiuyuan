@@ -137,7 +137,7 @@ typedef struct {
         int16_t servo_deg;
         struct {
             uint8_t loop;
-            float value[3];
+            float value[4];
         } tune;
         float store_value;
         uint8_t telemetry_hz;
@@ -497,11 +497,11 @@ static void log_params(void)
     (void)app_log_f32("param_l", l, 5u);
     (void)app_log_f32("param_r", r, 5u);
 
-    const float h[3] = {
+    const float h[4] = {
         heading_cfg.kp_rad_s_per_deg, heading_cfg.ki_rad_s_per_deg_s,
-        heading_cfg.w_max_rad_s,
+        heading_cfg.w_max_rad_s, heading_cfg.kd_rad_s_per_deg_s,
     };
-    (void)app_log_f32("head_param", h, 3u);
+    (void)app_log_f32("head_param", h, 4u);
 }
 
 static bool chassis_stopped(void)
@@ -757,6 +757,7 @@ static void process_motor_commands(TickType_t now)
                 heading_cfg.kp_rad_s_per_deg = command.u.tune.value[0];
                 heading_cfg.ki_rad_s_per_deg_s = command.u.tune.value[1];
                 heading_cfg.w_max_rad_s = command.u.tune.value[2];
+                heading_cfg.kd_rad_s_per_deg_s = command.u.tune.value[3];
                 log_params();
                 (void)app_log_text("param", "HEAD_OK");
             } else {
@@ -1269,17 +1270,22 @@ int motor_control_handle_text(motor_text_cmd_t cmd_id, const char *args, size_t 
         }
 
     case MOTOR_TEXT_HEADING: {
-        /* head:<kp>,<ki>,<wmax>  仅 RAM；范围保证不会把外环调成危险增益。 */
-        if (!parse_floats(args, len, v, 3u))
-            return ERR_INVAL;
-        if (!in_range(v[0], 0.0f, 0.10f) ||
-            !in_range(v[1], 0.0f, 0.05f) ||
-            !in_range(v[2], 0.05f, HEADING_W_MAX_DEFAULT_RAD_S))
+        /* head:<kp>,<ki>,<wmax>[,<kd>]  仅 RAM；kd 省略=0（保持旧命令语义）。 */
+        if (!parse_floats(args, len, v, 4u)) {
+            if (!parse_floats(args, len, v, 3u))
+                return ERR_INVAL;
+            v[3] = 0.0f;
+        }
+        if (!in_range(v[0], 0.0f, 0.30f) ||
+            !in_range(v[1], 0.0f, 0.10f) ||
+            !in_range(v[2], 0.05f, HEADING_W_MAX_DEFAULT_RAD_S) ||
+            !in_range(v[3], 0.0f, HEADING_KD_MAX_RAD_S_PER_DEG_S))
             return ERR_INVAL;
         motor_cmd_t command = { .kind = MOTOR_CMD_HEADING_TUNE };
         command.u.tune.value[0] = v[0];
         command.u.tune.value[1] = v[1];
         command.u.tune.value[2] = v[2];
+        command.u.tune.value[3] = v[3];
         return submit_command(&command);
     }
 

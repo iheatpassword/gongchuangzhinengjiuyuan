@@ -41,6 +41,8 @@ static void test_defaults_and_limits(void)
     CHECK_NEAR(c.v_inner_min_mps, 0.020f, 1e-7f);
     CHECK_NEAR(c.half_track_m, 0.0885f, 1e-7f);
     CHECK_NEAR(c.nominal_dt_s, 0.010f, 1e-7f);
+    CHECK_NEAR(c.kd_rad_s_per_deg_s, 0.0f, 1e-7f);
+    CHECK_NEAR(c.rate_tau_s, 0.040f, 1e-7f);
 
     /* F1: v=100mm/s allows the full 0.80; 60/50/30 mm/s are derated. */
     CHECK_NEAR(heading_w_limit(&c, 0.100f), 0.80f, 1e-6f);
@@ -258,6 +260,49 @@ static void test_limit_change_between_samples(void)
     CHECK_NEAR(s.integral_rad_s, 0.0f, 1e-7f);
 }
 
+static void test_derivative_damping(void)
+{
+    heading_config_t c;
+    heading_state_t s;
+    float w0, w1, w2;
+
+    heading_config_defaults(&c);
+    c.kp_rad_s_per_deg = 0.060f;
+    c.ki_rad_s_per_deg_s = 0.0f;       /* isolate P + D */
+    c.kd_rad_s_per_deg_s = 0.002f;      /* (rad/s)/(deg/s) */
+    heading_state_reset(&s);
+
+    /* First frame must not produce a derivative kick (rate history starts here). */
+    w0 = heading_update(&s, &c, true, 0.100f, 1.0f, 1000u);
+    CHECK_NEAR(w0, 0.060f, 1e-5f);
+    CHECK_NEAR(s.rate_deg_s, 0.0f, 1e-7f);
+
+    /* error 1.0 -> 0.9 over 10 ms: raw rate -10 deg/s; alpha=.01/(.04+.01)=.2
+     * -> filtered rate -2 deg/s -> D=-0.004 rad/s; P=0.054 -> w=0.050. */
+    w1 = heading_update(&s, &c, true, 0.100f, 0.9f, 1010u);
+    CHECK_NEAR(s.rate_deg_s, -2.0f, 1e-4f);
+    CHECK_NEAR(w1, 0.050f, 1e-4f);
+    CHECK(w1 < 0.054f); /* damping opposes the approaching correction */
+
+    /* same raw rate again: rate filter moves to -3.6; D=-0.0072; P=0.048. */
+    w2 = heading_update(&s, &c, true, 0.100f, 0.8f, 1020u);
+    CHECK_NEAR(s.rate_deg_s, -3.6f, 1e-3f);
+    CHECK_NEAR(w2, 0.0408f, 1e-4f);
+
+    /* Losing velocity authority clears the derivative history (no stale rate). */
+    (void)heading_update(&s, &c, false, 0.100f, 0.8f, 1030u);
+    w1 = heading_update(&s, &c, true, 0.100f, 1.0f, 1040u);
+    CHECK_NEAR(s.rate_deg_s, 0.0f, 1e-7f);
+    CHECK_NEAR(w1, 0.060f, 1e-5f);
+
+    /* With kd=0 the legacy P-only result is unchanged by this feature. */
+    c.kd_rad_s_per_deg_s = 0.0f;
+    heading_state_reset(&s);
+    (void)heading_update(&s, &c, true, 0.100f, 1.0f, 2000u);
+    w1 = heading_update(&s, &c, true, 0.100f, 0.9f, 2010u);
+    CHECK_NEAR(w1, 0.054f, 1e-5f);
+}
+
 int main(void)
 {
     test_defaults_and_limits();
@@ -266,6 +311,7 @@ int main(void)
     test_saturation_against_v_dependent_limit();
     test_no_authority_clears_integral();
     test_limit_change_between_samples();
+    test_derivative_damping();
 
     printf("heading_control tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

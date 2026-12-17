@@ -31,6 +31,8 @@
 #define HEADING_V_INNER_MIN_DEFAULT_MPS     0.020f
 #define HEADING_NOMINAL_DT_S                0.010f
 #define HEADING_MAX_DT_S                    0.100f
+#define HEADING_RATE_TAU_DEFAULT_S          0.040f  /* low-pass on yaw-rate estimate */
+#define HEADING_KD_MAX_RAD_S_PER_DEG_S      0.020f
 
 typedef struct {
     float kp_rad_s_per_deg;       /* (rad/s) / deg */
@@ -40,6 +42,8 @@ typedef struct {
     float v_inner_min_mps;        /* inner-wheel floor, m/s */
     float half_track_m;           /* B/2, m */
     float nominal_dt_s;           /* dt used for the first/invalid IMU frame */
+    float kd_rad_s_per_deg_s;     /* damping: w += Kd * d(error)/dt */
+    float rate_tau_s;             /* low-pass time constant for the derivative */
 } heading_config_t;
 
 typedef struct {
@@ -49,6 +53,9 @@ typedef struct {
     float w_limit_rad_s;          /* effective authority for this tick */
     uint32_t last_imu_ts_ms;
     bool have_imu_ts;
+    float last_error_deg;
+    float rate_deg_s;             /* filtered d(error)/dt, deg/s */
+    bool have_last_error;
 } heading_state_t;
 
 void heading_config_defaults(heading_config_t *cfg);
