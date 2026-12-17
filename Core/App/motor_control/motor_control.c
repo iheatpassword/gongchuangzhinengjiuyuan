@@ -259,6 +259,8 @@ static bool heading_braking;            /* 航向保持收到零速后的主动�
 static float heading_brake_base_mps;    /* 制动阶段的合成基础速度（有符号） */
 static bool heading_trimming;           /* 停车后原地回中（仅 mode1 零速） */
 static uint32_t heading_trim_ticks;     /* 回中持续时间，100 Hz tick 计数 */
+static bool heading_trim_completed;      /* 本次停车只回中一次，不在阈值附近反复起停 */
+static bool heading_has_driven;          /* 本次mode1是否真正下发过非零线速度；禁止使能前预转 */
 static uint32_t heading_turn_ticks;      /* mode3 本次动作已运行 tick */
 static uint32_t heading_turn_in_band;    /* mode3 连续在 DONE 带内 tick */
 static bool turn_done_latched;           /* flags.TURN_DONE，直到下一次转向 */
@@ -591,6 +593,8 @@ static void motion_envelope_reset(void)
     heading_brake_base_mps = 0.0f;
     heading_trimming = false;
     heading_trim_ticks = 0u;
+    heading_trim_completed = false;
+    heading_has_driven = false;
 }
 
 static void heading_enter_fault(void)
@@ -1094,6 +1098,8 @@ static void motor_control_task(void *argument)
                     heading_brake_base_mps = 0.0f;
                     heading_trimming = false;
                     heading_trim_ticks = 0u;
+                    heading_trim_completed = false;
+                    heading_has_driven = true;
                     if (target_v * v_track_mps < 0.0f)
                         v_track_mps = 0.0f;
                     if (fabsf(target_v) <= fabsf(v_track_mps)) {
@@ -1138,7 +1144,8 @@ static void motor_control_task(void *argument)
 
                         /* 制动包络结束后轮子仍会因惯性滑行一小段；必须等
                          * 编码器也确认停稳，才在原地把残余偏航修回目标。 */
-                        if (!heading_trimming && chassis_stopped() &&
+                        if (!heading_trimming && !heading_trim_completed && heading_has_driven &&
+                            chassis_stopped() &&
                             abs_error > HEADING_TRIM_ENTER_DEG) {
                             heading_trimming = true;
                             heading_trim_ticks = 0u;
@@ -1148,6 +1155,7 @@ static void motor_control_task(void *argument)
                                 heading_trim_ticks >= (HEADING_TRIM_TIMEOUT_MS / CTRL_PERIOD_MS)) {
                                 heading_trimming = false;
                                 heading_trim_ticks = 0u;
+                                heading_trim_completed = true;
                                 w = heading_update(&heading_state, &heading_cfg, fresh, 0.0f, error,
                                                    imu.timestamp_ms);
                             } else {
